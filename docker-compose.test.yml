@@ -191,7 +191,9 @@ services:
       context: ./ticket-service
       target: test
     profiles: ["tests"]
-    environment: *ticket-env
+    environment:
+      <<: *ticket-env
+      PERSISTENCE_RINGBUFFER: persistence-events-it-ticket
     command: ["pytest", "-q", "tests/integration"]
 
   payment-service-integration:

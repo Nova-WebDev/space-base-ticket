@@ -97,3 +97,123 @@ curl -s -X PATCH localhost:8080/api/admin/showtimes/01a21c62-c460-709b-a853-d826
 ```
 
 **404 SHOWTIME_NOT_FOUND** has the same shape as for GET. **400 INVALID_SHOWTIME** is returned for a naive or malformed `sale_opens_at`.
+
+---
+
+## Tickets (ticket-service): `/api/tickets`
+
+User routes need `X-User-Id` (see `docs/auth.md`). A missing, empty or longer-than-200-character value gives:
+
+**401 USER_REQUIRED**
+```json
+{"code":"USER_REQUIRED","message":"X-User-Id header is required","details":{}}
+```
+
+No Postgres access and no awaited Redis or ringbuffer call happens on any of these routes (design §2).
+
+### GET `/api/tickets/showtimes/{id}/seats`
+
+The seat map. It is a *view* built from the near cache (design §5.2) and may be a few milliseconds stale. Seat states are `available`, `held`, `sold`, and `unavailable` (the seat key is missing, so the seat fails closed). It needs no user.
+
+```
+curl -s localhost:8080/api/tickets/showtimes/01a21c6f-6ef6-72ea-aea4-a7b32fa3a8e3/seats
+```
+
+**200 OK** (after a reservation of seats 1-1 and 1-2)
+```json
+{"showtime_id":"01a21c6f-6ef6-72ea-aea4-a7b32fa3a8e3","title":"Arrival","hall":"Hall 2","rows":2,"cols":3,"price":900000,"seats":[{"row":1,"col":1,"state":"held"},{"row":1,"col":2,"state":"held"},{"row":1,"col":3,"state":"available"},{"row":2,"col":1,"state":"available"},{"row":2,"col":2,"state":"available"},{"row":2,"col":3,"state":"available"}]}
+```
+
+**404 SHOWTIME_NOT_FOUND**. This is also returned **before** the sale opens, because the space has no entry until the loader runs (decision D-017):
+```json
+{"code":"SHOWTIME_NOT_FOUND","message":"showtime not found","details":{"showtime_id":"0193a1c2-0000-7000-8000-000000000000"}}
+```
+
+**409 SALE_NOT_OPEN** (the entry exists but is still `loading`):
+```json
+{"code":"SALE_NOT_OPEN","message":"sale is not open yet","details":{"showtime_id":"01a21c6f-b016-7206-859f-f4cc258ecd9f"}}
+```
+
+### POST `/api/tickets/showtimes/{id}/reservations`
+
+Body `{"seats": [{"row": r, "col": c}, ...]}` with 1 to `MAX_SEATS_PER_RESERVATION` (6) distinct seats inside the hall. Seats are acquired in sorted order, and the response lists them sorted.
+
+```
+curl -s -X POST localhost:8080/api/tickets/showtimes/01a21c6f-6ef6-72ea-aea4-a7b32fa3a8e3/reservations \
+  -H 'content-type: application/json' -H 'X-User-Id: alice' \
+  -d '{"seats":[{"row":1,"col":2},{"row":1,"col":1}]}'
+```
+
+**202 Accepted.** The seats are locked to you in the space. Wait for SSE `reservation.confirmed` (the hold is durably on its way to Postgres) or poll GET below.
+```json
+{"reservation_id":"01a21c6f-791a-75a1-9afd-06f665c767cc","status":"pending","seats":[{"row":1,"col":1},{"row":1,"col":2}],"amount":1800000,"expires_at":"2026-11-27T10:01:37.274Z"}
+```
+
+**409 SEATS_UNAVAILABLE.** `details.seat` is the first seat, in sorted order, that could not be taken. `details.reason` is `taken`, or `hold_expired_during_reserve` (decision D-015).
+```json
+{"code":"SEATS_UNAVAILABLE","message":"seat is not available","details":{"seat":{"row":1,"col":1},"reason":"taken"}}
+```
+
+**400 INVALID_SEATS** has four forms:
+```json
+{"code":"INVALID_SEATS","message":"between 1 and 6 seats are required","details":{"count":0,"max":6}}
+```
+```json
+{"code":"INVALID_SEATS","message":"duplicate seat","details":{"seat":{"row":2,"col":1}}}
+```
+```json
+{"code":"INVALID_SEATS","message":"seat is outside the hall","details":{"seat":{"row":3,"col":1},"rows":2,"cols":3}}
+```
+```json
+{"code":"INVALID_SEATS","message":"seats are invalid","details":{"errors":[{"location":["body","seats","0","row"],"message":"Input should be a valid integer"}]}}
+```
+
+**404 SHOWTIME_NOT_FOUND** and **409 SALE_NOT_OPEN** have the same bodies as for the seat map. **401 USER_REQUIRED** is shown above.
+
+### GET `/api/tickets/reservations/{id}`
+
+Read directly from the members (no near cache). Only the owner can read it; anyone else gets 404, so existence does not leak. If the hold is past its deadline, this call performs the expiry itself (decision D-016).
+
+```
+curl -s localhost:8080/api/tickets/reservations/01a21c6f-791a-75a1-9afd-06f665c767cc -H 'X-User-Id: alice'
+```
+
+**200 OK**
+```json
+{"reservation_id":"01a21c6f-791a-75a1-9afd-06f665c767cc","showtime_id":"01a21c6f-6ef6-72ea-aea4-a7b32fa3a8e3","seats":[{"row":1,"col":1},{"row":1,"col":2}],"amount":1800000,"status":"held","expires_at":"2026-11-27T10:01:37.274Z","payment":null}
+```
+
+**200 OK**, after the deadline:
+```json
+{"reservation_id":"01a21c6f-b15a-769d-ad4c-9ca35fef210a","showtime_id":"01a21c6f-b01e-72b9-9d3b-8d6c417468e6","seats":[{"row":1,"col":1}],"amount":1000,"status":"expired","expires_at":"2026-11-27T09:56:54.674Z","payment":null}
+```
+
+`status` is one of `held`, `paying`, `sold`, `expired`, `cancelled`. `payment` is `null` or `{"ref", "result": "paid"|"refunded", "reason"}`.
+
+**404 RESERVATION_NOT_FOUND** (missing, or not yours):
+```json
+{"code":"RESERVATION_NOT_FOUND","message":"reservation not found","details":{"reservation_id":"01a21c6f-791a-75a1-9afd-06f665c767cc"}}
+```
+
+### DELETE `/api/tickets/reservations/{id}`
+
+Cancels a `held` reservation. This is owner only. It is not allowed once payment has started.
+
+```
+curl -s -X DELETE localhost:8080/api/tickets/reservations/01a21c6f-791a-75a1-9afd-06f665c767cc -H 'X-User-Id: alice'
+```
+
+**200 OK**
+```json
+{"reservation_id":"01a21c6f-791a-75a1-9afd-06f665c767cc","status":"cancelled"}
+```
+
+**409 RESERVATION_NOT_CANCELLABLE** (`details.status` is the current status: `paying`, `sold`, `expired` or `cancelled`):
+```json
+{"code":"RESERVATION_NOT_CANCELLABLE","message":"only a held reservation can be cancelled","details":{"reservation_id":"01a21c6f-791a-75a1-9afd-06f665c767cc","status":"cancelled"}}
+```
+```json
+{"code":"RESERVATION_NOT_CANCELLABLE","message":"only a held reservation can be cancelled","details":{"reservation_id":"01a21c6f-b15a-769d-ad4c-9ca35fef210a","status":"expired"}}
+```
+
+**404 RESERVATION_NOT_FOUND** and **401 USER_REQUIRED** are as above.

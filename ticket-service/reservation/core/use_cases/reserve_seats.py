@@ -1,0 +1,86 @@
+import logging
+
+from reservation.core.entities.reservation import Reservation, StoredReservation
+from reservation.core.entities.seat import Seat
+from reservation.core.errors.errors import InvalidSeats, SaleNotOpen, SeatsUnavailable, ShowtimeNotFound
+from reservation.core.interfaces.clock import Clock
+from reservation.core.interfaces.id_generator import IdGenerator
+from reservation.core.interfaces.reservation_repository import ReservationRepository
+from reservation.core.interfaces.seat_repository import SeatRepository
+from reservation.core.interfaces.showtime_repository import ShowtimeRepository
+from reservation.core.use_cases.side_effects import SideEffects
+
+log = logging.getLogger("ticket-service")
+
+
+class ReserveSeats:
+    def __init__(
+        self,
+        showtimes: ShowtimeRepository,
+        seats: SeatRepository,
+        reservations: ReservationRepository,
+        side_effects: SideEffects,
+        clock: Clock,
+        ids: IdGenerator,
+        hold_seconds: int,
+        max_seats: int,
+    ):
+        self._showtimes = showtimes
+        self._seats = seats
+        self._reservations = reservations
+        self._side_effects = side_effects
+        self._clock = clock
+        self._ids = ids
+        self._hold_ms = hold_seconds * 1000
+        self._max_seats = max_seats
+
+    async def execute(self, showtime_id: str, user_id: str, requested: list[Seat]) -> Reservation:
+        self._validate_shape(requested)
+        showtime = await self._showtimes.get(showtime_id)
+        if showtime is None:
+            raise ShowtimeNotFound(showtime_id)
+        if not showtime.is_open:
+            raise SaleNotOpen(showtime_id)
+        outside = [seat for seat in requested if not showtime.contains(seat)]
+        if outside:
+            raise InvalidSeats("seat is outside the hall", {"seat": outside[0].as_dict(), "rows": showtime.rows, "cols": showtime.cols})
+
+        held = Reservation.hold(self._ids.new_id(), showtime.id, user_id, requested, showtime.price, self._clock.now_ms(), self._hold_ms)
+        stored = await self._reservations.create(held)
+        acquired: list[Seat] = []
+        try:
+            for seat in held.seats:
+                if not await self._seats.acquire(showtime.id, seat, held.id):
+                    await self._roll_back(stored, acquired)
+                    raise SeatsUnavailable(seat.row, seat.col)
+                acquired.append(seat)
+        except SeatsUnavailable:
+            raise
+        except Exception:
+            await self._roll_back_quietly(stored, acquired)
+            raise
+        if held.is_due(self._clock.now_ms()):
+            await self._roll_back(stored, acquired)
+            raise SeatsUnavailable(held.seats[0].row, held.seats[0].col, "hold_expired_during_reserve")
+
+        self._side_effects.reservation_created(held)
+        return held
+
+    def _validate_shape(self, requested: list[Seat]) -> None:
+        if not 1 <= len(requested) <= self._max_seats:
+            raise InvalidSeats(f"between 1 and {self._max_seats} seats are required", {"count": len(requested), "max": self._max_seats})
+        if len(set(requested)) != len(requested):
+            duplicate = next(seat for seat in requested if requested.count(seat) > 1)
+            raise InvalidSeats("duplicate seat", {"seat": duplicate.as_dict()})
+
+    async def _roll_back(self, stored: StoredReservation, acquired: list[Seat]) -> None:
+        reservation = stored.reservation
+        for seat in reversed(acquired):
+            await self._seats.release(reservation.showtime_id, seat, reservation.id)
+        await self._reservations.remove(stored)
+
+    async def _roll_back_quietly(self, stored: StoredReservation, acquired: list[Seat]) -> None:
+        try:
+            await self._roll_back(stored, acquired)
+        except Exception:
+            log.exception(f"[reserve] rollback of {stored.reservation.id} failed; the reaper will expire it")

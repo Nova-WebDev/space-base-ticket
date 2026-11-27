@@ -81,3 +81,39 @@ Owner-approved decisions (C1, C2, SSE identity, JWT audience `cinema`, port 8080
 
 - **Choice:** `IdGenerator` uses `uuid.uuid7()` (Python 3.14).
 - **Why:** time-ordered ids keep Postgres primary-key inserts local in the index. Any UUID satisfies the design.
+
+## D-014 CAS token is the value read or the value this actor just wrote — NEEDS-REVIEW
+
+- **Context:** CLAUDE.md rule 5 requires passing "the value returned by `get`" as the CAS expected value. After a successful `replace_if_same(old, new)`, the settle step would need one more `get` to obey that literally.
+- **Choice:** a `StoredReservation` carries an opaque token. It is either the exact `HazelcastJsonValue` returned by `get` or `entry_set`, or the exact `HazelcastJsonValue` object this actor just wrote with a successful CAS. Nothing is ever re-serialized to build an expected value.
+- **Why:** the stored bytes equal the written bytes, so this is the same comparison and saves one round trip per settle. A concurrent writer still makes the CAS fail as it should. Covered by `test_reservation_cas_uses_the_exact_stored_value` (real cluster).
+
+## D-015 Reserve re-checks its own deadline after acquiring all seats — NEEDS-REVIEW
+
+- **Context:** if acquisition took longer than `HOLD_SECONDS`, a reaper could expire the reservation and release its seats while the reserve loop was still acquiring later seats. Those later seats would stay held by an expired, settled reservation forever: an availability leak, not a double booking.
+- **Choice:** after the last acquire, `if now >= expires_at`, roll back and return `409 SEATS_UNAVAILABLE` with `details.reason = "hold_expired_during_reserve"`. If the check passes, every acquire happened before `expires_at`, so no expiry (which requires `now >= expires_at` on the same host clock) can have run yet.
+- **Why:** it closes the leak for free. Unit test `test_hold_expiring_during_acquisition_is_rolled_back`.
+
+## D-016 Every actor that observes a due hold expires it (I5), including reads and cancel — NEEDS-REVIEW
+
+- **Context:** design §5.4 describes `GET /reservations/{id}` as a plain read, and §5.5 says cancel is allowed only from `held`. Invariant I5 says any actor that observes `now >= expires_at` performs the expire transition.
+- **Choice:** `GetReservation` and `CancelReservation` run the expire transition (CAS, release, settle, events) when they find an active reservation past its deadline. GET then returns `status: "expired"`, and cancel returns `409 RESERVATION_NOT_CANCELLABLE` with `status: "expired"`.
+- **Why:** a client polling GET never sees `held` after its deadline, even if every reaper is down. One CAS winner still exists, so events are not duplicated.
+
+## D-017 Not-yet-loaded showtime returns 404, not 409 (e2e test 8) — NEEDS-REVIEW
+
+- **Context:** design §14 test 8 says "reserving before `sale_opens_at` gives 409 `SALE_NOT_OPEN`". But design §5.1, §5.2 and §5.3 and the Phase 1 test require that Hazelcast holds **no** entry before the sale opens, and that a missing showtime is `404 SHOWTIME_NOT_FOUND`. The ticket-service cannot tell "scheduled" from "unknown" without Postgres, which rule 3 forbids on the request path.
+- **Options:** (a) return 409 for every unknown showtime, which hides genuine 404s; (b) let the worker write a `scheduled` entry to Hazelcast at creation, which changes the data contract and contradicts the Phase 1 test; (c) keep 404 before loading and 409 `SALE_NOT_OPEN` only while the entry is `loading`.
+- **Choice:** (c). E2e test 8 asserts 404 `SHOWTIME_NOT_FOUND` before `sale_opens_at`, 409 `SALE_NOT_OPEN` while the entry is `loading`, and 202 once the loader has opened it.
+- **Why:** it is the only option that keeps both the data contract and rule 3.
+
+## D-018 Repair re-persists and publishes seat events for the seats it changed — NEEDS-REVIEW
+
+- **Context:** design §5.6 step 2 re-applies seat effects and settles. A crash between the state CAS and the background tasks also loses the persistence event and the SSE events.
+- **Choice:** after a successful repair, the reaper re-adds a persistence event for the entry (type from its status; duplicates are safe because of version-guarded upserts, §5.9) and publishes `seats.sold` or `seats.released` listing only the seats whose CAS it won. It does not re-send user-targeted `reservation.*` events.
+- **Why:** Postgres would otherwise never learn about a transition whose actor crashed. Seat events follow the "only the CAS winner publishes" rule, so they are never duplicated.
+
+## D-019 `reservations-it-*` map config for isolated integration tests — NEEDS-REVIEW
+
+- **Context:** the test stack's three ticket-service replicas run reapers on `reservations`. They expired or repaired probe entries while a predicate test ran (observed once: the "due" probe was expired between create and query).
+- **Choice:** `hazelcast.yaml` adds `reservations-it-*` with the same backup, eviction and index settings. The predicate adapter test uses a unique `reservations-it-<uuid>`. Tests that verify reaper *outcomes* (crash recovery) stay on `reservations` and assert only the outcome, which either reaper may produce.

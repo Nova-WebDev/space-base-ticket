@@ -88,6 +88,25 @@ hazelcast:
           type: SORTED
           attributes:
             - expires_at
+    reservations-it-*:
+      backup-count: 1
+      async-backup-count: 0
+      in-memory-format: BINARY
+      time-to-live-seconds: 0
+      max-idle-seconds: 0
+      eviction:
+        eviction-policy: NONE
+        max-size-policy: PER_NODE
+        size: 2147483647
+      indexes:
+        - name: reservations_it_status
+          type: HASH
+          attributes:
+            - status
+        - name: reservations_it_expires_at
+          type: SORTED
+          attributes:
+            - expires_at
   ringbuffer:
     persistence-events:
       capacity: 200000

@@ -41,3 +41,28 @@ Tests:
 - `worker-unit`: **53 passed**. They cover validation (11 invalid cases plus bounds), reschedule, get, loader steps, a re-run after a crash at each of the 5 steps, open-in-Hazelcast repair keeping holds, the lock, isolation of a failing showtime, a CAS conflict, and the API codes and shapes.
 - `worker-integration`: **6 passed**. They cover the migrations, a sale 2 s ahead that has no Hazelcast entry before its time and is `open` with 120 `"A"` seats after it, reschedule, partial-load recovery, open-in-Hazelcast repair, and the advisory lock.
 - Earlier phases: e2e `test_00_infrastructure.py` **5 passed**.
+
+Commit: `f8df895`.
+
+## Phase 2 — ticket-service
+
+**Status:** done.
+
+Built:
+- Domain `reservation`.
+  - Entities: `Reservation`, `Seat`, `SeatState`, `Showtime`, `ReservationStatus`, events.
+  - Interfaces: `ShowtimeRepository`, `SeatRepository`, `ReservationRepository`, `EventPublisher`, `PersistenceOutbox`, `TaskRunner`, `Clock`, `IdGenerator`.
+  - Use cases: `GetSeatMap`, `ReserveSeats`, `GetReservation`, `CancelReservation`, `ExpireDueReservations`, `RepairUnsettledReservations`, `PurgeRetainedReservations`, plus the shared `Transitions` and `SideEffects`.
+- Reserve writes the held entry first, acquires in sorted order, rolls back on failure or error, and re-checks its deadline (D-015).
+- Near cache as design §3.6, with TTL. The seat map uses per-key `get` with `gather` when the near cache is on and `get_all` when it is off (rule 7).
+- `BackgroundTasks` keeps references, logs failures and drains on shutdown. The outbox retries with the backoff 1, 2, 4, 8, 16, then 30 s capped.
+- Three reaper loops (expire, repair, purge) with up to 20 % jitter in the lifespan.
+- Routers, schemas, DI and the global `DomainError` handler.
+- `docs/api.md` tickets section with captured responses. `docs/sse-contract.md` §8 lists the published events, with a captured stream.
+
+Tests:
+- `ticket-service-unit`: **76 passed**. They cover every path of §5.2–5.6, the rollback on the 3rd of 4 seats, sorted acquisition, entry-before-seat, the stale-view proof (rule 2), deferred side effects, confirm-after-persist, the reaper race (one winner, one event set), repair, purge, the outbox backoff, the task runner, the envelope and the API codes.
+- `ticket-service-integration`: **11 passed**, 3 consecutive runs. They cover CAS adapters, exact-token reservation CAS, predicates (isolated map), the ringbuffer outbox, near-cache staleness across two clients (< 1 s), served-from-near-cache hits, the poisoned near cache refusing a reservation, the TTL config, crash mid-reserve cleaned by the reaper, crash-before-seat-effects repaired, and the Redis publisher.
+- `e2e`: **13 passed**, 3 consecutive runs. This is test_00 (5) plus tests 1, 2, 3, 7, 8 (×2, D-017) and 9 (seats.*, confirmed, expired), and every replica showing a hold within 1 s through nginx.
+- Earlier phases: `worker-unit` 53 passed, `worker-integration` 6 passed.
+- Bug found by a test and fixed: a reaper that lost the expire CAS counted the expiry as its own (`Outcome.won`).

@@ -1,23 +1,39 @@
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+
 from fastapi import FastAPI, Request
 
-from app.settings import settings
+from app.exception_handler import install_exception_handlers
+from app.settings import Settings, settings
+from di.container import Container, build_container
+from routers.tickets_router import router as tickets_router
 
-app = FastAPI()
-
-
-@app.middleware("http")
-async def identify_instance(request: Request, call_next):
-    response = await call_next(request)
-    response.headers["X-Service"] = "ticket-service"
-    response.headers["X-Instance"] = settings.instance_name
-    return response
+SERVICE_NAME = "ticket-service"
 
 
-@app.get("/health")
-async def health() -> dict:
-    return {"status": "ok", "service": "ticket-service", "instance": settings.instance_name}
+def create_app(container_factory: Callable[[Settings], AbstractAsyncContextManager[Container]] = build_container) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        async with container_factory(settings) as container:
+            application.state.container = container
+            yield
+
+    application = FastAPI(lifespan=lifespan)
+
+    @application.middleware("http")
+    async def identify_instance(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Service"] = SERVICE_NAME
+        response.headers["X-Instance"] = settings.instance_name
+        return response
+
+    @application.get("/health")
+    async def health() -> dict:
+        return {"status": "ok", "service": SERVICE_NAME, "instance": settings.instance_name, "near_cache": settings.near_cache_enabled}
+
+    install_exception_handlers(application)
+    application.include_router(tickets_router)
+    return application
 
 
-@app.get("/api/tickets/placeholder")
-async def placeholder() -> dict:
-    return {"service": "ticket-service", "instance": settings.instance_name}
+app = create_app()
