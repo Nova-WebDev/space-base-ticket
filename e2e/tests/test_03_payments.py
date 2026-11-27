@@ -2,6 +2,7 @@ import asyncio
 import time
 from datetime import datetime
 
+from support.postgres import drained
 from support.api import get_reservation, open_showtime, reserve, seat_state, user, wait_until
 from support.payments import complete, start
 from support.settings import HOLD_SECONDS, PAYMENT_EXTENSION_SECONDS
@@ -33,7 +34,7 @@ async def test_04_concurrent_starts_extend_exactly_once(http):
     assert {response.json()["status"] for response in responses} == {"paying"}
 
 
-async def test_05_late_payment_is_refunded_and_releases_seats(http):
+async def test_05_late_payment_is_refunded_and_releases_seats(http, hz, pg):
     showtime_id, owner, created = await _held(http, seats=((2, 2), (2, 3)))
     reservation_id = created["reservation_id"]
     assert (await start(http, reservation_id, owner)).status_code == 200
@@ -51,9 +52,13 @@ async def test_05_late_payment_is_refunded_and_releases_seats(http):
     assert reservation["payment"]["result"] == "refunded" and reservation["payment"]["ref"] == "pay-late"
     again = await complete(http, reservation_id, owner, "pay-late")
     assert again.status_code == 409 and again.json() == body
+    assert await drained(pg, hz)
+    payment = await pg.fetchrow("SELECT payment_ref, result, amount FROM payments WHERE reservation_id = $1", reservation_id)
+    assert tuple(payment) == ("pay-late", "refunded", created["amount"])
+    assert await pg.fetchval("SELECT status FROM reservations WHERE id = $1", reservation_id) == "expired"
 
 
-async def test_06_deadline_race_ends_sold_or_refunded_never_both(http, hz):
+async def test_06_deadline_race_ends_sold_or_refunded_never_both(http, hz, pg):
     rows, cols = 20, 10
     showtime_id = await open_showtime(http, rows=rows, cols=cols)
     owners = [user() for _ in range(rows * cols)]
@@ -96,6 +101,12 @@ async def test_06_deadline_race_ends_sold_or_refunded_never_both(http, hz):
             assert value == "A"
     assert check_consistency(await snapshot(hz, showtime_id, rows, cols)) == []
     assert 0 < codes.count(200) < len(codes), f"race window missed: {codes.count(200)} sold of {len(codes)}"
+    assert await drained(pg, hz)
+    sold_rows = await pg.fetchval("SELECT count(*) FROM sold_seats WHERE showtime_id = $1", showtime_id)
+    assert sold_rows == codes.count(200)
+    results_by_kind = dict(await pg.fetch("SELECT p.result, count(*) FROM payments p JOIN reservations r ON r.id = p.reservation_id WHERE r.showtime_id = $1 GROUP BY p.result", showtime_id))
+    assert results_by_kind.get("paid", 0) == codes.count(200)
+    assert results_by_kind.get("refunded", 0) == codes.count(409)
 
 
 async def test_07_sold_seat_is_final_after_a_real_purchase(http, hz):

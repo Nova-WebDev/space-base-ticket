@@ -11,6 +11,8 @@ class Settings(BaseSettings):
     database_url: str
     loader_interval_ms: int = 1000
     persist_batch_max: int = 500
+    persistence_ringbuffer: str = "persistence-events"
+    consumer_name: str = "persistence-events"
     log_level: str = "INFO"
     instance_name: str = socket.gethostname()
 

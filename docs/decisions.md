@@ -146,3 +146,25 @@ Owner-approved decisions (C1, C2, SSE identity, JWT audience `cinema`, port 8080
 - **Context:** nginx resolved service names once at start. After `docker compose up --build` recreated the ticket-service replicas with new IPs, every e2e request through nginx failed while nginx stayed "healthy" (observed: 12 of 18 e2e tests failed).
 - **Choice:** `resolver 127.0.0.11 valid=2s` and `server <svc>:8000 resolve` in each upstream (nginx 1.31.8 supports `resolve` with `zone`). Verified: after force-recreating all replicas without touching nginx, the infrastructure suite passed and round robin still reached 3 instances.
 - **Why:** replicas can be recreated or scaled without restarting nginx.
+
+## D-025 Consumer applies each event inside a savepoint; deterministic integrity errors become violations — NEEDS-REVIEW
+
+- **Context:** design §5.9 says to retry a failed batch without advancing. An event that can never apply (for example, a reservation whose showtime is not in Postgres, which breaks the foreign key) would then block the consumer forever.
+- **Choice:** one transaction per batch, as designed, with a `SAVEPOINT` per event. An `IntegrityError` from one event rolls back only that event and records `invariant_violations(kind = "unapplicable_event")` with the error. Any other failure (connection loss, timeout) rolls back the whole batch, which is retried with the backoff 1, 2, 4, 8, 16, then 30 s without advancing.
+- **Why:** the alarm table still fires (the e2e suite asserts it stays empty), and the consumer cannot be wedged by one bad event. Integration test `test_event_for_an_unknown_showtime_is_recorded_not_retried_forever`.
+
+## D-026 Malformed ringbuffer items and payment conflicts are recorded violations — NEEDS-REVIEW
+
+- **Choice:** an item that is not valid `PersistenceEvent` JSON is recorded as `malformed_event` (sequence plus the first 2000 characters) and skipped. A `payments` row that already exists with a different `(payment_ref, result)` is recorded as `payment_conflict`. Duplicates with equal values are ignored. `sold_seats` conflicts for a different reservation are `double_sale`, logged at CRITICAL (design §5.9 step 6). Double sales are detected with `INSERT … ON CONFLICT DO NOTHING RETURNING` plus a lookup, so the batch transaction is never aborted by the unique key.
+- **Why:** each of these is a broken invariant, and none of them should stop the consumer.
+
+## D-027 Gaps are detected from the first sequence actually returned — NEEDS-REVIEW
+
+- **Context:** design §5.9 step 3 compares the head sequence with `last_sequence + 1`. `read_many` clamps a stale start sequence to the head (verified in Phase 0), so the first returned sequence carries the same information without an extra `head_sequence` round trip.
+- **Choice:** `gap = first_returned − (last_sequence + 1)` when positive, logged at ERROR, and consumption continues from there. When it is **negative** (the ringbuffer restarted at 0 after a full cluster loss), the consumer logs CRITICAL and resets the stored offset to the new sequence. Otherwise the forward-only offset update would keep Postgres pointing past every new event.
+- **Why:** both cases are logged loudly and neither wedges the consumer. Unit tests `test_gap_is_logged_…` and `test_sequence_regression_…`, and integration test `test_offset_reset_after_sequence_regression_on_postgres`.
+
+## D-028 Blocking `read_many` timeouts are treated as idle — NEEDS-REVIEW
+
+- **Choice:** `read_many(last + 1, min = 1, max = PERSIST_BATCH_MAX)` blocks on an empty ringbuffer until the client invocation timeout (120 s default). `OperationTimeoutError` and `HazelcastTimeoutError` are treated as "no events" and the read is reissued immediately. Other read errors back off.
+- **Why:** it avoids cancelling parked server-side reads, which would accumulate blocked operations on the member.

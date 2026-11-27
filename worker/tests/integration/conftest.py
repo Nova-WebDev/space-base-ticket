@@ -48,7 +48,7 @@ async def database():
 
 @pytest.fixture
 async def settings(database) -> Settings:
-    return Settings(database_url=database[0], loader_interval_ms=200)
+    return Settings(database_url=database[0], loader_interval_ms=200, persistence_ringbuffer=f"persistence-events-it-{uuid.uuid4().hex[:10]}")
 
 
 @pytest.fixture

@@ -6,6 +6,7 @@ import time
 import httpx
 from hazelcast.core import HazelcastJsonValue
 
+from support.postgres import drained
 from support.api import create_showtime, get_reservation, open_showtime, reserve, seat_state, user, wait_open, wait_until
 from support.settings import BASE_URL, HOLD_SECONDS
 from support.space import check_consistency, seat_values, snapshot
@@ -23,7 +24,7 @@ async def test_01_single_seat_contention_has_exactly_one_winner(http):
     assert {response.json()["code"] for response in responses if response.status_code == 409} == {"SEATS_UNAVAILABLE"}
 
 
-async def test_02_overlapping_multi_seat_requests_never_double_book(http, hz):
+async def test_02_overlapping_multi_seat_requests_never_double_book(http, hz, pg):
     showtime_id = await open_showtime(http, rows=10, cols=10)
     rng = random.Random(20261127)
     requests = [rng.sample([(r, c) for r in range(1, 11) for c in range(1, 11)], rng.randint(1, 6)) for _ in range(300)]
@@ -46,8 +47,17 @@ async def test_02_overlapping_multi_seat_requests_never_double_book(http, hz):
     statuses = {json.loads(final.second[winner["reservation_id"]])["status"] for winner in winners}
     assert statuses == {"expired"}
 
+    assert await drained(pg, hz)
+    space = {rid: json.loads(raw) for rid, raw in final.second.items()}
+    rows = {str(row["id"]): row for row in await pg.fetch("SELECT id, status, version, seats FROM reservations WHERE showtime_id = $1", showtime_id)}
+    assert set(rows) == set(space)
+    for rid, entry in space.items():
+        assert (rows[rid]["status"], rows[rid]["version"]) == (entry["status"], entry["version"]), rid
+        assert json.loads(rows[rid]["seats"]) == entry["seats"]
+    assert await pg.fetchval("SELECT count(*) FROM sold_seats WHERE showtime_id = $1", showtime_id) == 0
 
-async def test_03_expired_hold_releases_the_seat_and_notifies(http):
+
+async def test_03_expired_hold_releases_the_seat_and_notifies(http, hz, pg):
     showtime_id = await open_showtime(http, rows=3, cols=3)
     alice = user()
     listener = await SseListener(alice).start()
@@ -63,6 +73,8 @@ async def test_03_expired_hold_releases_the_seat_and_notifies(http):
         reservation = (await get_reservation(http, reservation_id, alice)).json()
         assert reservation["status"] == "expired"
         await listener.wait_for("reservation.expired", timeout=2, reservation_id=reservation_id)
+        assert await drained(pg, hz)
+        assert await pg.fetchval("SELECT status FROM reservations WHERE id = $1", reservation_id) == "expired"
     finally:
         await listener.stop()
 

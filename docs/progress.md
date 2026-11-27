@@ -86,3 +86,23 @@ Tests:
 - `payment-service-integration`: **4 passed**. They cover 10 truly concurrent starts extending once on the real cluster, a sale with seats `"S"`, a late refund with seats `"A"`, and outbox items in the ringbuffer.
 - `e2e`: **18 passed**, 3 consecutive runs. Phase 2's 13 plus tests 4, 5, 6 (200 reservations at the deadline while reapers run; each ends sold, or expired with a refund; space consistency check; both outcomes occurred), 7 (real purchase) and 9 (payment events and audiences).
 - Earlier phases: `ticket-service-unit` 76, `ticket-service-integration` 11, `worker-unit` 53, `worker-integration` 6. All pass.
+
+Commit: `a10c735`.
+
+## Phase 4 — Worker: persistence consumer
+
+**Status:** done.
+
+Built:
+- Domain `persistence` in the worker: event parsing, `EventSource`, `PersistenceStore`, `Sleeper`, and `ConsumePersistenceEvents`.
+- The consumer is a `SupervisedTask` in the worker lifespan with clean shutdown. It does the following:
+  - loads the stored offset and reads `read_many(last+1, 1, PERSIST_BATCH_MAX)`;
+  - applies one transaction per batch: version-guarded upserts of `reservations`, `sold_seats` on sold snapshots, `payments` when present, and the offset;
+  - detects gaps and sequence regressions (D-027) and records invariant violations (D-025, D-026);
+  - retries a failed batch with backoff without advancing.
+
+Tests:
+- `worker-unit`: **64 passed** (11 new consumer tests). They cover version ordering, duplicates, a double sale recorded while consumption continues, gap handling, retry without advancing (offset unchanged during 6 failures, backoff 1, 2, 4, 8, 16, 30), resume from the stored offset, batch size, malformed items, payment conflicts and sequence regression.
+- `worker-integration`: **12 passed** (6 new). They cover the version guard, duplicates and payments on real Postgres, a double sale in the same transaction, an unapplicable event, a ringbuffer drain with resume from the stored offset, the lifespan consumer and the offset reset.
+- `e2e`: **19 passed**, 3 consecutive runs. They add the Postgres checks for tests 2 (all reservations match the space after drain), 3 (expired), 5 (payments `refunded`) and 6 (`sold_seats` and `payments` match the outcomes), and test 10 (worker stopped, 3 sales, worker started, Postgres catches up from the stored offset). An autouse fixture asserts after **every** e2e test that the consumer drained and `invariant_violations` is empty.
+- Earlier phases re-run: `ticket-service-unit` 76, `ticket-service-integration` 11, `payment-service-unit` 37, `payment-service-integration` 4. All pass.
