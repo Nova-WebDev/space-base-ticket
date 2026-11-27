@@ -8,4 +8,5 @@ async def create_hazelcast_client(settings: Settings) -> HazelcastClient:
         cluster_name=settings.hz_cluster_name,
         cluster_members=settings.hz_member_list,
         default_int_type="LONG",
+        heartbeat_timeout=settings.hz_heartbeat_timeout_seconds,
     )

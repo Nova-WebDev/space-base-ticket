@@ -48,16 +48,20 @@ class ReserveSeats:
         held = Reservation.hold(self._ids.new_id(), showtime.id, user_id, requested, showtime.price, self._clock.now_ms(), self._hold_ms)
         stored = await self._reservations.create(held)
         acquired: list[Seat] = []
+        in_flight: Seat | None = None
         try:
             for seat in held.seats:
+                in_flight = seat
                 if not await self._seats.acquire(showtime.id, seat, held.id):
+                    in_flight = None
                     await self._roll_back(stored, acquired)
                     raise SeatsUnavailable(seat.row, seat.col)
                 acquired.append(seat)
+                in_flight = None
         except SeatsUnavailable:
             raise
         except Exception:
-            await self._roll_back_quietly(stored, acquired)
+            await self._roll_back_quietly(stored, acquired + ([in_flight] if in_flight is not None else []))
             raise
         if held.is_due(self._clock.now_ms()):
             await self._roll_back(stored, acquired)

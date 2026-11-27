@@ -194,6 +194,7 @@ services:
     environment:
       <<: *ticket-env
       PERSISTENCE_RINGBUFFER: persistence-events-it-ticket
+      RESERVATIONS_MAP: reservations-it-ticket
     command: ["pytest", "-q", "tests/integration"]
 
   payment-service-integration:
@@ -204,6 +205,7 @@ services:
     environment:
       <<: *payment-env
       PERSISTENCE_RINGBUFFER: persistence-events-it-payment
+      RESERVATIONS_MAP: reservations-it-payment
     command: ["pytest", "-q", "tests/integration"]
 
   worker-integration:

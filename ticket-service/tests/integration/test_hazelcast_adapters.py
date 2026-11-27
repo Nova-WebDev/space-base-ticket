@@ -31,8 +31,8 @@ async def test_seat_cas_semantics_on_real_cluster(raw):
     assert await (await raw.get_map("seats")).get(f"{showtime_id}:99-99") is None
 
 
-async def test_reservation_cas_uses_the_exact_stored_value(raw):
-    repository = HazelcastReservationRepository(await raw.get_map("reservations"))
+async def test_reservation_cas_uses_the_exact_stored_value(raw, settings):
+    repository = HazelcastReservationRepository(await raw.get_map(settings.reservations_map))
     created = await repository.create(_reservation())
     read = await repository.get(created.reservation.id)
     assert read.reservation == created.reservation

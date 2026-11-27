@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     redis_url: str = "redis://redis:6379/0"
     event_channel: str = "events"
     persistence_ringbuffer: str = "persistence-events"
+    reservations_map: str = "reservations"
+    hz_heartbeat_timeout_seconds: float = 10.0
     shutdown_drain_seconds: float = 10.0
     log_level: str = "INFO"
     instance_name: str = socket.gethostname()

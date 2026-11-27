@@ -59,7 +59,7 @@ async def build_container(settings: Settings) -> AsyncIterator[Container]:
     runner = BackgroundTasks()
     try:
         ports = Ports(
-            reservations=HazelcastReservationRepository(await client.get_map("reservations")),
+            reservations=HazelcastReservationRepository(await client.get_map(settings.reservations_map)),
             seats=HazelcastSeatRepository(await client.get_map("seats")),
             outbox=RingbufferPersistenceOutbox(await client.get_ringbuffer(settings.persistence_ringbuffer)),
             publisher=RedisEventPublisher(redis_client, settings.event_channel),

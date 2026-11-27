@@ -19,9 +19,9 @@ async def settled_entry(reservations, reservation_id: str) -> dict:
         await asyncio.sleep(0.02)
 
 
-async def test_crash_mid_reserve_is_cleaned_up_by_the_reaper(raw, replica_a):
+async def test_crash_mid_reserve_is_cleaned_up_by_the_reaper(raw, replica_a, settings):
     showtime_id = await open_showtime(raw)
-    reservations = await raw.get_map("reservations")
+    reservations = await raw.get_map(settings.reservations_map)
     seats = await raw.get_map("seats")
     reservation_id = str(uuid.uuid7())
     now = int(time.time() * 1000)
@@ -41,7 +41,7 @@ async def test_crash_mid_reserve_is_cleaned_up_by_the_reaper(raw, replica_a):
 
 async def test_crash_between_state_cas_and_seat_effects_is_repaired(raw, replica_a, settings):
     showtime_id = await open_showtime(raw)
-    reservations = await raw.get_map("reservations")
+    reservations = await raw.get_map(settings.reservations_map)
     seats = await raw.get_map("seats")
     reservation_id = str(uuid.uuid7())
     now = int(time.time() * 1000)

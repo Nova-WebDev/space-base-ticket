@@ -57,6 +57,15 @@ async def test_member_error_mid_reserve_rolls_back_and_propagates(world):
     assert world.runner.queued == []
 
 
+async def test_lost_response_after_a_member_applied_the_cas_still_releases_that_seat(world):
+    world.open_showtime()
+    world.seats.lose_response_on_acquire = Seat(1, 2)
+    with pytest.raises(ConnectionError):
+        await world.reserve([(1, 1), (1, 2), (1, 3)])
+    assert [world.seats.value("show-1", 1, c) for c in (1, 2, 3)] == ["A", "A", "A"]
+    assert world.reservations.entries == {}
+
+
 async def test_hold_expiring_during_acquisition_is_rolled_back(world):
     world.open_showtime()
 

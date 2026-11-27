@@ -57,6 +57,7 @@ class FakeSeats(SeatRepository):
         self.stale_view: dict[tuple[str, Seat], str] = {}
         self.log: list[tuple[str, Seat, str]] = []
         self.fail_on_acquire: Seat | None = None
+        self.lose_response_on_acquire: Seat | None = None
         self.before_cas = None
 
     def fill(self, showtime: Showtime) -> None:
@@ -82,7 +83,10 @@ class FakeSeats(SeatRepository):
     async def acquire(self, showtime_id: str, seat: Seat, reservation_id: str) -> bool:
         if self.fail_on_acquire == seat:
             raise ConnectionError("member unreachable")
-        return await self._cas("acquire", showtime_id, seat, AVAILABLE_VALUE, reservation_id)
+        result = await self._cas("acquire", showtime_id, seat, AVAILABLE_VALUE, reservation_id)
+        if self.lose_response_on_acquire == seat:
+            raise ConnectionError("member died after applying the operation")
+        return result
 
     async def release(self, showtime_id: str, seat: Seat, reservation_id: str) -> bool:
         return await self._cas("release", showtime_id, seat, reservation_id, AVAILABLE_VALUE)

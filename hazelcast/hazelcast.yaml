@@ -5,6 +5,8 @@ hazelcast:
     hazelcast.map.invalidation.batch.size: 100
     hazelcast.map.invalidation.batchfrequency.seconds: 1
     hazelcast.phone.home.enabled: false
+    hazelcast.heartbeat.interval.seconds: 1
+    hazelcast.max.no.heartbeat.seconds: 10
   network:
     port:
       auto-increment: false

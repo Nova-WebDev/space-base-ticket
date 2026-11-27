@@ -1,6 +1,7 @@
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from hazelcast.errors import HazelcastError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.kernel.errors import DomainError
@@ -28,6 +29,11 @@ def install_exception_handlers(app: FastAPI) -> None:
     async def handle_http_error(_request: Request, error: StarletteHTTPException) -> JSONResponse:
         code = "NOT_FOUND" if error.status_code == 404 else "HTTP_ERROR"
         return JSONResponse(error_body(code, str(error.detail)), status_code=error.status_code)
+
+    @app.exception_handler(HazelcastError)
+    async def handle_space_error(_request: Request, error: HazelcastError) -> JSONResponse:
+        logger.error(f"space unavailable: {error!r}")
+        return JSONResponse(error_body("SPACE_UNAVAILABLE", "the space is temporarily unavailable; retry"), status_code=503)
 
     @app.exception_handler(Exception)
     async def handle_unexpected_error(_request: Request, error: Exception) -> JSONResponse:

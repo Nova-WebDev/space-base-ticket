@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     persist_batch_max: int = 500
     persistence_ringbuffer: str = "persistence-events"
     consumer_name: str = "persistence-events"
+    hz_heartbeat_timeout_seconds: float = 10.0
     log_level: str = "INFO"
     instance_name: str = socket.gethostname()
 

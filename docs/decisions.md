@@ -168,3 +168,24 @@ Owner-approved decisions (C1, C2, SSE identity, JWT audience `cinema`, port 8080
 
 - **Choice:** `read_many(last + 1, min = 1, max = PERSIST_BATCH_MAX)` blocks on an empty ringbuffer until the client invocation timeout (120 s default). `OperationTimeoutError` and `HazelcastTimeoutError` are treated as "no events" and the read is reissued immediately. Other read errors back off.
 - **Why:** it avoids cancelling parked server-side reads, which would accumulate blocked operations on the member.
+
+## D-029 Reserve rollback after an error also releases the seat that was in flight — NEEDS-REVIEW
+
+- **Context (bug found while preparing chaos test 11):** if a seat `replace_if_same(A → reservation_id)` executes on a member but the response is lost (the member dies, or the connection drops), the client raises. Rollback used to release only the seats already confirmed as acquired, and then `remove_if_same` deleted the reservation. The in-flight seat stayed held by a reservation id that no longer existed. No reaper or repair could find it, so it was **lost forever**. This is an availability leak, not a double booking (I1 still held).
+- **Choice:** `ReserveSeats` tracks the seat in flight. On an unexpected exception, the rollback releases `acquired + [in_flight]`. The release is a CAS that expects the reservation's own id, so it is harmless if the acquire never applied. A plain `False` from the acquire stays unambiguous, because the client does not redo non-idempotent operations (`redo_operation` is left at its default, `False`).
+- **Why:** it closes the leak at the cost of at most one extra CAS, on the error path only. Unit test `test_lost_response_after_a_member_applied_the_cas_still_releases_that_seat` (passed: ticket-service-unit 77 passed). It has not yet been re-verified under the real chaos test (see `docs/progress.md`, Phase 5).
+
+## D-030 Faster failure detection and 503 for space errors — NEEDS-REVIEW (unverified)
+
+- **Context:** in the first run of chaos test 11, after `SIGKILL` of hz2, at least one request through nginx hung for more than 30 s (`httpx.ReadTimeout`). Members and clients use 60 s heartbeat timeouts by default, so operations on the dead member's partitions stall until it is declared dead.
+- **Choice (implemented, not yet verified):**
+  - members: `hazelcast.heartbeat.interval.seconds: 1` and `hazelcast.max.no.heartbeat.seconds: 10`;
+  - all three Python clients: `heartbeat_timeout = HZ_HEARTBEAT_TIMEOUT_SECONDS` (10);
+  - ticket-service and payment-service map any `HazelcastError` to `503 SPACE_UNAVAILABLE` (previously a generic `500 INTERNAL_ERROR`).
+- **Why:** it bounds the failover stall to about 10 s, and clients get a retryable status. Risk: 10 s is more sensitive to long GC pauses (false member removal) than 60 s.
+
+## D-031 Integration tests use an isolated reservations map — NEEDS-REVIEW
+
+- **Context (bug found by chaos test 11's autouse check):** the ticket-service and payment-service integration tests wrote probe reservations, for Hazelcast-only showtimes, into the shared `reservations` map. The test stack's own ticket-service reapers expired or repaired them and persisted them to the main ringbuffer. The worker then recorded `unapplicable_event` violations (foreign key: the showtime does not exist in Postgres). The e2e `invariant_violations` check correctly failed.
+- **Choice:** the map name is configurable (`RESERVATIONS_MAP`, default `reservations`). The integration runners use `reservations-it-ticket` and `reservations-it-payment` (indexes from the `reservations-it-*` wildcard config, D-019), together with their own ringbuffers (D-008).
+- **Status:** after a fresh `down -v` / `up`, `ticket-service-integration` gave 11 passed and `payment-service-integration` gave 4 passed. The chaos test run after that reported no violation failure. The remaining failure was the status-code assertion (see `docs/progress.md`).
