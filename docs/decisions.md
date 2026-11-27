@@ -117,3 +117,32 @@ Owner-approved decisions (C1, C2, SSE identity, JWT audience `cinema`, port 8080
 
 - **Context:** the test stack's three ticket-service replicas run reapers on `reservations`. They expired or repaired probe entries while a predicate test ran (observed once: the "due" probe was expired between create and query).
 - **Choice:** `hazelcast.yaml` adds `reservations-it-*` with the same backup, eviction and index settings. The predicate adapter test uses a unique `reservations-it-<uuid>`. Tests that verify reaper *outcomes* (crash recovery) stay on `reservations` and assert only the outcome, which either reaper may produce.
+
+## D-020 `complete` on a `held` reservation: 409 PAYMENT_NOT_STARTED, and expire it if it is due — NEEDS-REVIEW
+
+- **Context:** design §5.8 step 2 says `held` gives 409 `PAYMENT_NOT_STARTED`. I5 also applies when the hold is past its deadline.
+- **Choice:** `held` and not due: 409 `PAYMENT_NOT_STARTED` with `details.status = "held"`, and nothing is recorded. `held` and due: run the expire transition first (CAS, release, settle, events), then 409 `PAYMENT_NOT_STARTED` with `details.status = "expired"`. A retry then hits the "expired without payment" branch and records a refund (409 `PAYMENT_TOO_LATE`).
+- **Why:** it follows §5.8 literally and still honours I5. **Open question for the owner:** should a payment that arrives without `/start` also be refunded on the first call? Today the first call returns 409 without recording the money.
+
+## D-021 `payment_failed` is also sent when money arrives for an already ended reservation — NEEDS-REVIEW
+
+- **Context:** design §4 lists `reservation.payment_failed` only for the late-complete transition (`paying → expired`). §5.8 step 4 records a refund for a plain `expired` or `cancelled` reservation but lists no event.
+- **Choice:** publish `reservation.payment_failed` with the refund block in both cases, and persist the refund (persistence type follows the status: `reservation.expired` or `reservation.cancelled`, with a new version that carries `payment`).
+- **Why:** the user must learn that the money will be refunded, whichever path recorded it. Postgres needs the `payments` row (`refunded`) either way.
+
+## D-022 Recording a refund on an ended reservation keeps its `settled` flag — NEEDS-REVIEW
+
+- **Choice:** `with_payment` bumps `version` and `updated_at` and sets `payment`. It does **not** reset `settled`, unlike state transitions.
+- **Why:** the seat effect of that terminal state already ran. Resetting `settled` would only make the repair sweep redo idempotent seat CASes. Unit test `test_payment_for_ended_reservation_records_a_refund`.
+
+## D-023 `start` on a `paying` reservation past its deadline expires it — NEEDS-REVIEW
+
+- **Context:** design §5.7 step 2 says `paying` returns 200 with the current entry.
+- **Choice:** `paying` and not due returns 200 with the current entry, with no extension. `paying` and due: the expire transition (I5), then 409 `RESERVATION_EXPIRED`.
+- **Why:** a 200 with a deadline in the past would invite a doomed payment. Unit test `test_start_on_paying_past_deadline_expires_it`.
+
+## D-024 nginx re-resolves upstreams every 2 s — NEEDS-REVIEW
+
+- **Context:** nginx resolved service names once at start. After `docker compose up --build` recreated the ticket-service replicas with new IPs, every e2e request through nginx failed while nginx stayed "healthy" (observed: 12 of 18 e2e tests failed).
+- **Choice:** `resolver 127.0.0.11 valid=2s` and `server <svc>:8000 resolve` in each upstream (nginx 1.31.8 supports `resolve` with `zone`). Verified: after force-recreating all replicas without touching nginx, the infrastructure suite passed and round robin still reached 3 instances.
+- **Why:** replicas can be recreated or scaled without restarting nginx.

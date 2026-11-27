@@ -66,3 +66,23 @@ Tests:
 - `e2e`: **13 passed**, 3 consecutive runs. This is test_00 (5) plus tests 1, 2, 3, 7, 8 (×2, D-017) and 9 (seats.*, confirmed, expired), and every replica showing a hold within 1 s through nginx.
 - Earlier phases: `worker-unit` 53 passed, `worker-integration` 6 passed.
 - Bug found by a test and fixed: a reaper that lost the expire CAS counted the expiry as its own (`Outcome.won`).
+
+Commit: `caefdf6`.
+
+## Phase 3 — payment-service
+
+**Status:** done.
+
+Built:
+- Its own copy of the reservation entity (`payment/core/entities`) and its own Hazelcast adapter. No code is imported from ticket-service.
+- `StartPayment` and `CompletePayment` exactly as §5.7–5.8, with every idempotent branch and the CAS-lost re-read loop (D-020 to D-023).
+- Background side effects with the same outbox backoff and Redis publisher contract.
+- Router, schemas, DI, error handler and `INVALID_PAYMENT_REQUEST` (D-011).
+- nginx now re-resolves upstreams (D-024). This bug was found by the e2e run after a rebuild.
+- `docs/api.md` payments section with captured responses. `docs/sse-contract.md` payment events.
+
+Tests:
+- `payment-service-unit`: **37 passed**. They cover every branch of §5.7–5.8: one extension, a concurrent start loser, sold, ended, due held, due paying, the 1 ms boundaries, sale, idempotent repeat, a different ref, not started, late refund, idempotent late refund, a refund for ended reservations, deadline equality, lost CASes in both directions, invalid refs, ownership, and API shapes.
+- `payment-service-integration`: **4 passed**. They cover 10 truly concurrent starts extending once on the real cluster, a sale with seats `"S"`, a late refund with seats `"A"`, and outbox items in the ringbuffer.
+- `e2e`: **18 passed**, 3 consecutive runs. Phase 2's 13 plus tests 4, 5, 6 (200 reservations at the deadline while reapers run; each ends sold, or expired with a refund; space consistency check; both outcomes occurred), 7 (real purchase) and 9 (payment events and audiences).
+- Earlier phases: `ticket-service-unit` 76, `ticket-service-integration` 11, `worker-unit` 53, `worker-integration` 6. All pass.

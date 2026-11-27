@@ -201,7 +201,9 @@ services:
       context: ./payment-service
       target: test
     profiles: ["tests"]
-    environment: *payment-env
+    environment:
+      <<: *payment-env
+      PERSISTENCE_RINGBUFFER: persistence-events-it-payment
     command: ["pytest", "-q", "tests/integration"]
 
   worker-integration:

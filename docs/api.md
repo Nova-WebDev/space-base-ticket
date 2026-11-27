@@ -217,3 +217,88 @@ curl -s -X DELETE localhost:8080/api/tickets/reservations/01a21c6f-791a-75a1-9af
 ```
 
 **404 RESERVATION_NOT_FOUND** and **401 USER_REQUIRED** are as above.
+
+---
+
+## Payments (payment-service): `/api/payments`
+
+The gateway is simulated: `POST /complete` means "the gateway reports the money was taken". User routes need `X-User-Id`, and **401 USER_REQUIRED** is the same as for tickets. The examples in this section were captured through nginx on the test stack (`HOLD_SECONDS=3`, `PAYMENT_EXTENSION_SECONDS=3`), because the time-dependent cases need short windows.
+
+### POST `/api/payments/reservations/{id}/start`
+
+Moves `held` to `paying` and extends `expires_at` by `PAYMENT_EXTENSION_SECONDS`, **once** (design §4.1). Repeated or concurrent calls return the same deadline (e2e test 4: 10 concurrent calls, one deadline).
+
+```
+curl -s -X POST localhost:8080/api/payments/reservations/01a21c78-b2b9-7749-9488-99b1411d91b7/start -H 'X-User-Id: alice'
+```
+
+**200 OK**, first call and every repeat:
+```json
+{"reservation_id":"01a21c78-b2b9-7749-9488-99b1411d91b7","status":"paying","amount":1800000,"expires_at":"2026-11-27T10:06:47.849Z"}
+```
+
+**409 RESERVATION_EXPIRED.** The hold's deadline passed before start, and this call expired it:
+```json
+{"code":"RESERVATION_EXPIRED","message":"the hold expired before payment started","details":{"reservation_id":"01a21c79-0209-70c6-9199-283fd07b91db"}}
+```
+
+**409 RESERVATION_NOT_ACTIVE.** The reservation is already `expired` (for example, by a reaper) or `cancelled`:
+```json
+{"code":"RESERVATION_NOT_ACTIVE","message":"reservation is no longer active","details":{"reservation_id":"01a21c78-b2dd-7395-a0df-ac3148e382e4","status":"cancelled"}}
+```
+```json
+{"code":"RESERVATION_NOT_ACTIVE","message":"reservation is no longer active","details":{"reservation_id":"01a21c78-b2ed-76e0-9a5f-5c9d122f86ea","status":"expired"}}
+```
+
+**409 ALREADY_PAID**
+```json
+{"code":"ALREADY_PAID","message":"reservation is already paid","details":{"reservation_id":"01a21c78-b2b9-7749-9488-99b1411d91b7"}}
+```
+
+**404 RESERVATION_NOT_FOUND** (missing, or not yours):
+```json
+{"code":"RESERVATION_NOT_FOUND","message":"reservation not found","details":{"reservation_id":"01a21c78-b2b9-7749-9488-99b1411d91b7"}}
+```
+
+### POST `/api/payments/reservations/{id}/complete`
+
+Body `{"payment_ref": "<gateway reference>"}`: a non-empty string of at most 200 characters.
+
+```
+curl -s -X POST localhost:8080/api/payments/reservations/01a21c78-b2b9-7749-9488-99b1411d91b7/complete \
+  -H 'content-type: application/json' -H 'X-User-Id: alice' -d '{"payment_ref":"gw-7f3a"}'
+```
+
+**200 OK**. Repeating the call with the same `payment_ref` returns the same body (idempotent):
+```json
+{"reservation_id":"01a21c78-b2b9-7749-9488-99b1411d91b7","status":"paid","payment_ref":"gw-7f3a"}
+```
+
+**409 PAYMENT_TOO_LATE.** The money must be refunded, and `details.refund` says how much and why. Repeating the call returns the stored body.
+
+The hold expired while paying:
+```json
+{"code":"PAYMENT_TOO_LATE","message":"payment arrived after the reservation ended; it will be refunded","details":{"reservation_id":"01a21c79-0dd2-74ee-9315-808d706a6656","payment_ref":"gw-late","refund":{"amount":900000,"reason":"hold expired before payment completed"}}}
+```
+
+The reservation had already been expired by a reaper, or was cancelled:
+```json
+{"code":"PAYMENT_TOO_LATE","message":"payment arrived after the reservation ended; it will be refunded","details":{"reservation_id":"01a21c78-b2dd-7395-a0df-ac3148e382e4","payment_ref":"gw-c1","refund":{"amount":900000,"reason":"reservation was not active when payment arrived"}}}
+```
+
+**409 PAYMENT_NOT_STARTED** (`/start` was never called; decision D-020):
+```json
+{"code":"PAYMENT_NOT_STARTED","message":"payment was not started for this reservation","details":{"reservation_id":"01a21c78-b2b9-7749-9488-99b1411d91b7","status":"held"}}
+```
+
+**409 ALREADY_PAID** (sold with a different `payment_ref`):
+```json
+{"code":"ALREADY_PAID","message":"reservation is already paid","details":{"reservation_id":"01a21c78-b2b9-7749-9488-99b1411d91b7"}}
+```
+
+**400 INVALID_PAYMENT_REQUEST** (decision D-011):
+```json
+{"code":"INVALID_PAYMENT_REQUEST","message":"payment request is invalid","details":{"errors":[{"location":["body","payment_ref"],"message":"Field required"},{"location":["body","ref"],"message":"Extra inputs are not permitted"}]}}
+```
+
+**404 RESERVATION_NOT_FOUND** and **401 USER_REQUIRED** are as above.

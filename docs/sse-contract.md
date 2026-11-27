@@ -151,3 +151,16 @@ data: {"event":"seats.held","scope":"showtime:01a21c70-734a-73e6-96f1-cd18493ea3
 event: reservation.confirmed
 data: {"event":"reservation.confirmed","scope":"showtime:01a21c70-734a-73e6-96f1-cd18493ea3b8","meta":{"event_id":"01a21c70-8032-71db-bc33-85ce54fcdc44","type":"reservation.confirmed","occurred_at":"2026-11-27T09:57:44.626Z","version":1},"data":{"reservation_id":"01a21c70-8029-762e-b2d8-6a5667a3c592","showtime_id":"01a21c70-734a-73e6-96f1-cd18493ea3b8","seats":[{"row":1,"col":1},{"row":1,"col":2}],"amount":1800000,"expires_at":"2026-11-27T10:02:44.617Z"}}
 ```
+
+### Published by payment-service (Phase 3)
+
+| Event | When | `meta.version` |
+|---|---|---|
+| `reservation.payment_started` (user) | the `held → paying` CAS winner | 2 on the normal path |
+| `seats.sold` (broadcast) | after `paying → sold`, listing only seats whose sell CAS succeeded | version after the sale |
+| `reservation.paid` (user) | after `paying → sold` | version after the sale |
+| `seats.released` (`reason: "expired"`) | after a late complete (`paying → expired` with refund), or a start or complete that expired a due hold | version after the expiry |
+| `reservation.payment_failed` (user) | after a late complete, and also after a payment arrives for an already ended reservation (decision D-021) | version after the refund was recorded |
+| `reservation.expired` (user) | when a start or complete found a due `held` reservation and expired it | version after the expiry |
+
+Verified by e2e `test_09_sse_audiences_for_payment_events`: only Alice receives `payment_started`, `paid` and `payment_failed`, both users receive `seats.sold`, and Bob receives no `reservation.*` event.
