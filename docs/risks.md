@@ -1,0 +1,17 @@
+# Risks, limitations and unverified assumptions
+
+Severity: **high** (can break the core promise or lose data), **medium** (degrades realtime behaviour or operations), **low** (cosmetic or very unlikely).
+
+| ID | Risk | Severity | Impact | Mitigation | Status |
+|---|---|---|---|---|---|
+| R-01 | **Client bug: `get_all` on a near-cached map** never populates the near cache and raises `ValueError` once any requested key is near-cached (asyncio and classic client 5.7.0). | high | A seat map built with `get_all` would crash after any per-key `get`. | CLAUDE.md rule 7: ticket-service builds the seat map with per-key `get` and `asyncio.gather`. A unit test guards the adapter. Upstream report proposed. | done (rule), test from Phase 2 |
+| R-02 | **Lost invalidations on member failure.** The Python client has no near-cache repairing or sequence tracking. It clears the near cache only on a full cluster restart. | medium | Seat map entries can stay stale after a member dies. The view only: CAS is unaffected (rule 2). | Near cache `time_to_live = NEAR_CACHE_TTL_SECONDS` (10 s) bounds staleness. Chaos test 11 checks invariants, not view freshness. | done (TTL) |
+| R-03 | **Theoretical near-cache race:** a `get` in flight when a remote write's invalidation arrives may cache the older value after the invalidation. | low | A stale seat state in the view until the next change of that seat or the TTL. | Not observed in 400 spike trials. Bounded by R-02's TTL. Never used for decisions. | accepted |
+| R-04 | **`default_int_type` must be `LONG`.** With the default `INT`, predicate arguments above 2^31 (epoch ms) raise `HazelcastSerializationError`. | high | The reaper's expire, repair and retention queries would fail. | CLAUDE.md rule 8. Every client bootstrap sets `default_int_type="LONG"`. Integration tests run the real predicates. | done |
+| R-05 | **Seats are not co-located (C1).** One showtime's seats live on many partitions. | low | A seat map near-cache miss fans out to many partitions. A multi-seat reserve touches several partition threads. Correctness is unaffected. | Owner-approved. Measured in `docs/benchmark.md`. | accepted |
+| R-06 | **Unverified identity (`X-User-Id`).** | high in production | Impersonation and an open admin API. | Plan in `docs/auth.md`. | open (by design §13) |
+| R-07 | **SSE delivery is at most once.** Redis pub/sub drops events while the gateway is disconnected. A slow client is disconnected when its queue of 100 fills. | medium | Clients miss events. | Design §7: clients re-fetch on reconnect. Documented in `docs/client-flow.md`. | accepted |
+| R-08 | **SSE broadcasts are global.** The gateway has no topics, so every client receives every showtime's `seats.*` events. | medium | Bandwidth grows with total sale activity, not per hall. | Clients filter by `data.showtime_id`. Topic support would need a gateway change. | accepted |
+| R-09 | **Docker registry mirror is flaky.** Image pulls through the configured mirror failed intermittently with 502. | low | Fresh setups may need retries. | Retried. All images are pinned and cached locally. | operational |
+| R-10 | **The e2e runner has the Docker socket** (D-005). | low | A compromised test container controls the host's Docker. | Test profile only, never in production compose. | accepted |
+| R-11 | **Missing dev keys.** If `.dev-keys/public_key.pem` is missing, Docker bind-mounts an empty directory and sse-gateway fails to start. | low | Confusing first run. | README step 1 runs `scripts/gen-dev-keys.sh`. | done |

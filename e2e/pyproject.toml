@@ -1,0 +1,24 @@
+[project]
+name = "e2e"
+version = "0.1.0"
+description = "Cinema ticket sale: end-to-end tests through nginx"
+requires-python = ">=3.14"
+dependencies = [
+    "pytest>=8.4.0",
+    "pytest-asyncio>=1.1.0",
+    "httpx>=0.28.0",
+    "hazelcast-python-client==5.7.0",
+    "asyncpg>=0.30.0",
+    "redis>=8.1.0",
+    "cryptography>=50.0.1",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]
+pythonpath = ["."]

@@ -1,0 +1,163 @@
+name: cinema
+
+x-hz-member: &hz-member
+  image: hazelcast/hazelcast:5.7.0-slim
+  environment:
+    HAZELCAST_CONFIG: /opt/hazelcast/config_ext/hazelcast.yaml
+    HZ_CLUSTERNAME: ${HZ_CLUSTER_NAME:-cinema}
+    JAVA_OPTS: -Xms1g -Xmx1g
+  volumes:
+    - ./hazelcast/hazelcast.yaml:/opt/hazelcast/config_ext/hazelcast.yaml:ro
+  healthcheck:
+    test: ["CMD-SHELL", "curl -sf http://localhost:5701/hazelcast/health/ready || exit 1"]
+    interval: 5s
+    timeout: 3s
+    retries: 30
+    start_period: 10s
+  restart: unless-stopped
+
+x-hz-env: &hz-env
+  HZ_CLUSTER_NAME: ${HZ_CLUSTER_NAME:-cinema}
+  HZ_MEMBERS: hz1:5701,hz2:5701,hz3:5701
+
+x-hz-ready: &hz-ready
+  hz1: {condition: service_healthy}
+  hz2: {condition: service_healthy}
+  hz3: {condition: service_healthy}
+
+x-python-health: &python-health
+  test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"]
+  interval: 5s
+  timeout: 3s
+  retries: 30
+  start_period: 5s
+
+services:
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "8080:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      ticket-service: {condition: service_healthy}
+      payment-service: {condition: service_healthy}
+      worker: {condition: service_healthy}
+      sse-gateway: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:17-alpine
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      CINEMA_DB_USER: cinema
+      CINEMA_DB_PASSWORD: ${CINEMA_DB_PASSWORD:-cinema}
+      CINEMA_DB_NAME: cinema
+    volumes:
+      - ./postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cinema -d cinema"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  hz1:
+    <<: *hz-member
+    hostname: hz1
+  hz2:
+    <<: *hz-member
+    hostname: hz2
+  hz3:
+    <<: *hz-member
+    hostname: hz3
+
+  sse-gateway:
+    build: ./sse-gateway
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      EVENT_CHANNEL: events
+      PUBLIC_KEY_PATH: /keys/public_key.pem
+      JWT_AUDIENCE: cinema
+    volumes:
+      - ./.dev-keys/public_key.pem:/keys/public_key.pem:ro
+    depends_on:
+      redis: {condition: service_healthy}
+    healthcheck: *python-health
+    restart: unless-stopped
+
+  ticket-service:
+    build:
+      context: ./ticket-service
+      target: runtime
+    deploy:
+      replicas: 3
+    environment:
+      <<: *hz-env
+      NEAR_CACHE_ENABLED: ${NEAR_CACHE_ENABLED:-true}
+      NEAR_CACHE_MAX_SIZE: 100000
+      NEAR_CACHE_TTL_SECONDS: 10
+      HOLD_SECONDS: ${HOLD_SECONDS:-300}
+      MAX_SEATS_PER_RESERVATION: 6
+      REAPER_INTERVAL_MS: 1000
+      SETTLE_GRACE_MS: 5000
+      RESERVATION_RETENTION_SECONDS: 3600
+      REDIS_URL: redis://redis:6379/0
+      EVENT_CHANNEL: events
+    depends_on:
+      <<: *hz-ready
+      redis: {condition: service_healthy}
+    healthcheck: *python-health
+    restart: unless-stopped
+
+  payment-service:
+    build:
+      context: ./payment-service
+      target: runtime
+    environment:
+      <<: *hz-env
+      PAYMENT_EXTENSION_SECONDS: ${PAYMENT_EXTENSION_SECONDS:-180}
+      REDIS_URL: redis://redis:6379/0
+      EVENT_CHANNEL: events
+    depends_on:
+      <<: *hz-ready
+      redis: {condition: service_healthy}
+    healthcheck: *python-health
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ./worker
+      target: runtime
+    environment:
+      <<: *hz-env
+      DATABASE_URL: postgresql+asyncpg://cinema:${CINEMA_DB_PASSWORD:-cinema}@postgres:5432/cinema
+      LOADER_INTERVAL_MS: 1000
+      PERSIST_BATCH_MAX: 500
+    depends_on:
+      <<: *hz-ready
+      postgres: {condition: service_healthy}
+    healthcheck: *python-health
+    restart: unless-stopped
+
+volumes:
+  postgres-data:

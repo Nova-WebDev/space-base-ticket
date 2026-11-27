@@ -1,0 +1,229 @@
+name: cinema-test
+
+x-hz-member: &hz-member
+  image: hazelcast/hazelcast:5.7.0-slim
+  environment:
+    HAZELCAST_CONFIG: /opt/hazelcast/config_ext/hazelcast.yaml
+    HZ_CLUSTERNAME: cinema-test
+    JAVA_OPTS: -Xms512m -Xmx512m
+  volumes:
+    - ./hazelcast/hazelcast.yaml:/opt/hazelcast/config_ext/hazelcast.yaml:ro
+  healthcheck:
+    test: ["CMD-SHELL", "curl -sf http://localhost:5701/hazelcast/health/ready || exit 1"]
+    interval: 3s
+    timeout: 3s
+    retries: 40
+    start_period: 5s
+  restart: "no"
+
+x-hz-env: &hz-env
+  HZ_CLUSTER_NAME: cinema-test
+  HZ_MEMBERS: hz1:5701,hz2:5701,hz3:5701
+
+x-hz-ready: &hz-ready
+  hz1: {condition: service_healthy}
+  hz2: {condition: service_healthy}
+  hz3: {condition: service_healthy}
+
+x-python-health: &python-health
+  test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"]
+  interval: 3s
+  timeout: 3s
+  retries: 40
+  start_period: 3s
+
+x-ticket-env: &ticket-env
+  <<: *hz-env
+  NEAR_CACHE_ENABLED: "true"
+  NEAR_CACHE_MAX_SIZE: 100000
+  NEAR_CACHE_TTL_SECONDS: 10
+  HOLD_SECONDS: 3
+  MAX_SEATS_PER_RESERVATION: 6
+  REAPER_INTERVAL_MS: 500
+  SETTLE_GRACE_MS: 2000
+  RESERVATION_RETENTION_SECONDS: 3600
+  REDIS_URL: redis://redis:6379/0
+  EVENT_CHANNEL: events
+
+x-payment-env: &payment-env
+  <<: *hz-env
+  PAYMENT_EXTENSION_SECONDS: 3
+  REDIS_URL: redis://redis:6379/0
+  EVENT_CHANNEL: events
+
+x-worker-env: &worker-env
+  <<: *hz-env
+  DATABASE_URL: postgresql+asyncpg://cinema:cinema@postgres:5432/cinema
+  LOADER_INTERVAL_MS: 300
+  PERSIST_BATCH_MAX: 500
+
+services:
+  nginx:
+    image: nginx:alpine
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      ticket-service: {condition: service_healthy}
+      payment-service: {condition: service_healthy}
+      worker: {condition: service_healthy}
+      sse-gateway: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  postgres:
+    image: postgres:17-alpine
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      CINEMA_DB_USER: cinema
+      CINEMA_DB_PASSWORD: cinema
+      CINEMA_DB_NAME: cinema
+    volumes:
+      - ./postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cinema -d cinema"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  hz1:
+    <<: *hz-member
+    hostname: hz1
+  hz2:
+    <<: *hz-member
+    hostname: hz2
+  hz3:
+    <<: *hz-member
+    hostname: hz3
+
+  sse-gateway:
+    build: ./sse-gateway
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      EVENT_CHANNEL: events
+      PUBLIC_KEY_PATH: /keys/public_key.pem
+      JWT_AUDIENCE: cinema
+    volumes:
+      - ./.dev-keys/public_key.pem:/keys/public_key.pem:ro
+    depends_on:
+      redis: {condition: service_healthy}
+    healthcheck: *python-health
+
+  ticket-service:
+    build:
+      context: ./ticket-service
+      target: runtime
+    deploy:
+      replicas: 3
+    environment: *ticket-env
+    depends_on:
+      <<: *hz-ready
+      redis: {condition: service_healthy}
+    healthcheck: *python-health
+
+  payment-service:
+    build:
+      context: ./payment-service
+      target: runtime
+    environment: *payment-env
+    depends_on:
+      <<: *hz-ready
+      redis: {condition: service_healthy}
+    healthcheck: *python-health
+
+  worker:
+    build:
+      context: ./worker
+      target: runtime
+    environment: *worker-env
+    depends_on:
+      <<: *hz-ready
+      postgres: {condition: service_healthy}
+    healthcheck: *python-health
+
+  infra:
+    image: redis:7-alpine
+    entrypoint: ["true"]
+    depends_on:
+      nginx: {condition: service_healthy}
+
+  ticket-service-unit:
+    build:
+      context: ./ticket-service
+      target: test
+    profiles: ["tests"]
+    command: ["pytest", "-q", "tests/unit"]
+
+  payment-service-unit:
+    build:
+      context: ./payment-service
+      target: test
+    profiles: ["tests"]
+    command: ["pytest", "-q", "tests/unit"]
+
+  worker-unit:
+    build:
+      context: ./worker
+      target: test
+    profiles: ["tests"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://unused:unused@localhost:1/unused
+    command: ["pytest", "-q", "tests/unit"]
+
+  ticket-service-integration:
+    build:
+      context: ./ticket-service
+      target: test
+    profiles: ["tests"]
+    environment: *ticket-env
+    command: ["pytest", "-q", "tests/integration"]
+
+  payment-service-integration:
+    build:
+      context: ./payment-service
+      target: test
+    profiles: ["tests"]
+    environment: *payment-env
+    command: ["pytest", "-q", "tests/integration"]
+
+  worker-integration:
+    build:
+      context: ./worker
+      target: test
+    profiles: ["tests"]
+    environment: *worker-env
+    command: ["pytest", "-q", "tests/integration"]
+
+  e2e:
+    build: ./e2e
+    profiles: ["tests"]
+    environment:
+      <<: *hz-env
+      BASE_URL: http://nginx
+      DATABASE_URL: postgresql://cinema:cinema@postgres:5432/cinema
+      REDIS_URL: redis://redis:6379/0
+      DEV_PRIVATE_KEY: /keys/private_key.pem
+      JWT_AUDIENCE: cinema
+      HOLD_SECONDS: 3
+      PAYMENT_EXTENSION_SECONDS: 3
+      COMPOSE_PROJECT_NAME: cinema-test
+    volumes:
+      - ./.dev-keys/private_key.pem:/keys/private_key.pem:ro
+      - ./scripts:/scripts:ro
+      - /var/run/docker.sock:/var/run/docker.sock

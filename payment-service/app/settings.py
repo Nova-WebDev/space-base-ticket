@@ -1,0 +1,22 @@
+import socket
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
+
+    hz_cluster_name: str = "cinema"
+    hz_members: str = "hz1:5701,hz2:5701,hz3:5701"
+    payment_extension_seconds: int = 180
+    redis_url: str = "redis://redis:6379/0"
+    event_channel: str = "events"
+    log_level: str = "INFO"
+    instance_name: str = socket.gethostname()
+
+    @property
+    def hz_member_list(self) -> list[str]:
+        return [member.strip() for member in self.hz_members.split(",") if member.strip()]
+
+
+settings = Settings()

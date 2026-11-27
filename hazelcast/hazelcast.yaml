@@ -1,0 +1,103 @@
+hazelcast:
+  cluster-name: cinema
+  properties:
+    hazelcast.map.invalidation.batch.enabled: false
+    hazelcast.map.invalidation.batch.size: 100
+    hazelcast.map.invalidation.batchfrequency.seconds: 1
+    hazelcast.phone.home.enabled: false
+  network:
+    port:
+      auto-increment: false
+      port: 5701
+    join:
+      auto-detection:
+        enabled: false
+      multicast:
+        enabled: false
+      tcp-ip:
+        enabled: true
+        member-list:
+          - hz1:5701
+          - hz2:5701
+          - hz3:5701
+    rest-api:
+      enabled: true
+      endpoint-groups:
+        HEALTH_CHECK:
+          enabled: true
+        CLUSTER_READ:
+          enabled: false
+        CLUSTER_WRITE:
+          enabled: false
+        DATA:
+          enabled: false
+        HOT_RESTART:
+          enabled: false
+        WAN:
+          enabled: false
+        CP:
+          enabled: false
+  jet:
+    enabled: false
+  map:
+    default:
+      backup-count: 1
+      async-backup-count: 0
+      time-to-live-seconds: 0
+      max-idle-seconds: 0
+      eviction:
+        eviction-policy: NONE
+        max-size-policy: PER_NODE
+        size: 2147483647
+    showtimes:
+      backup-count: 1
+      async-backup-count: 0
+      in-memory-format: BINARY
+      time-to-live-seconds: 0
+      max-idle-seconds: 0
+      eviction:
+        eviction-policy: NONE
+        max-size-policy: PER_NODE
+        size: 2147483647
+    seats:
+      backup-count: 1
+      async-backup-count: 0
+      in-memory-format: BINARY
+      time-to-live-seconds: 0
+      max-idle-seconds: 0
+      eviction:
+        eviction-policy: NONE
+        max-size-policy: PER_NODE
+        size: 2147483647
+    reservations:
+      backup-count: 1
+      async-backup-count: 0
+      in-memory-format: BINARY
+      time-to-live-seconds: 0
+      max-idle-seconds: 0
+      eviction:
+        eviction-policy: NONE
+        max-size-policy: PER_NODE
+        size: 2147483647
+      indexes:
+        - name: reservations_status
+          type: HASH
+          attributes:
+            - status
+        - name: reservations_expires_at
+          type: SORTED
+          attributes:
+            - expires_at
+  ringbuffer:
+    persistence-events:
+      capacity: 200000
+      backup-count: 1
+      async-backup-count: 0
+      time-to-live-seconds: 3600
+      in-memory-format: BINARY
+    persistence-events-*:
+      capacity: 200000
+      backup-count: 1
+      async-backup-count: 0
+      time-to-live-seconds: 3600
+      in-memory-format: BINARY

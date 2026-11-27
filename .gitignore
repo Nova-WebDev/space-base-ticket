@@ -1,0 +1,9 @@
+.dev-keys/
+**/__pycache__/
+**/.venv/
+**/.pytest_cache/
+*.pyc
+.env
+loadtest/results/
+sse-gateway/.idea/
+sse-gateway/logs/
