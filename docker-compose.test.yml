@@ -207,7 +207,9 @@ services:
       context: ./worker
       target: test
     profiles: ["tests"]
-    environment: *worker-env
+    environment:
+      <<: *worker-env
+      POSTGRES_ADMIN_URL: postgresql://postgres:postgres@postgres:5432/postgres
     command: ["pytest", "-q", "tests/integration"]
 
   e2e:

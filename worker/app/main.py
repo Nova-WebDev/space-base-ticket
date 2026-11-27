@@ -1,23 +1,39 @@
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+
 from fastapi import FastAPI, Request
 
-from app.settings import settings
+from app.exception_handler import install_exception_handlers
+from app.settings import Settings, settings
+from di.container import Container, build_container
+from routers.admin_router import router as admin_router
 
-app = FastAPI()
-
-
-@app.middleware("http")
-async def identify_instance(request: Request, call_next):
-    response = await call_next(request)
-    response.headers["X-Service"] = "worker"
-    response.headers["X-Instance"] = settings.instance_name
-    return response
+SERVICE_NAME = "worker"
 
 
-@app.get("/health")
-async def health() -> dict:
-    return {"status": "ok", "service": "worker", "instance": settings.instance_name}
+def create_app(container_factory: Callable[[Settings], AbstractAsyncContextManager[Container]] = build_container) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        async with container_factory(settings) as container:
+            application.state.container = container
+            yield
+
+    application = FastAPI(lifespan=lifespan)
+
+    @application.middleware("http")
+    async def identify_instance(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Service"] = SERVICE_NAME
+        response.headers["X-Instance"] = settings.instance_name
+        return response
+
+    @application.get("/health")
+    async def health() -> dict:
+        return {"status": "ok", "service": SERVICE_NAME, "instance": settings.instance_name}
+
+    install_exception_handlers(application)
+    application.include_router(admin_router)
+    return application
 
 
-@app.get("/api/admin/placeholder")
-async def placeholder() -> dict:
-    return {"service": "worker", "instance": settings.instance_name}
+app = create_app()
