@@ -5,15 +5,25 @@ from app.logger import logger
 from payment.core.interfaces.task_runner import TaskRunner
 
 
+DEFAULT_MAX_PENDING = 10000
+
+
 class BackgroundTasks(TaskRunner):
-    def __init__(self):
+    def __init__(self, max_pending: int = DEFAULT_MAX_PENDING):
         self._tasks: set[asyncio.Task] = set()
         self._accepting = True
+        self._max_pending = max_pending
+        self._dropped = 0
 
     def spawn(self, work: Coroutine, name: str) -> None:
         if not self._accepting:
             work.close()
             logger.error(f"[tasks] dropped '{name}': shutting down")
+            return
+        if len(self._tasks) >= self._max_pending:
+            work.close()
+            self._dropped += 1
+            logger.error(f"[tasks] dropped '{name}': {len(self._tasks)} background tasks pending (cap {self._max_pending}); {self._dropped} dropped so far")
             return
         task = asyncio.create_task(work, name=name)
         self._tasks.add(task)
@@ -21,6 +31,9 @@ class BackgroundTasks(TaskRunner):
 
     def pending(self) -> int:
         return len(self._tasks)
+
+    def statistics(self) -> dict:
+        return {"pending": len(self._tasks), "dropped": self._dropped, "max_pending": self._max_pending}
 
     async def drain(self, timeout_s: float) -> None:
         self._accepting = False

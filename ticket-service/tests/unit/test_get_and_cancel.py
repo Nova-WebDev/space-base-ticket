@@ -58,6 +58,18 @@ async def test_cancel_releases_seats_and_settles(world):
     assert released.target == "*" and released.version == 2
 
 
+async def test_cancel_cas_applied_but_reported_lost_is_treated_as_won(world):
+    reservation = await _reserved(world)
+    world.reservations.report_lost_after_applying = 1
+    cancelled = await world.container.cancel_reservation.execute(reservation.id, "alice")
+    assert cancelled.status is ReservationStatus.CANCELLED
+    assert world.reservations.current(reservation.id).settled is True
+    assert set(world.held_by(reservation).values()) == {"A"}
+    await world.runner.run_all()
+    assert world.outbox.types() == ["reservation.cancelled"]
+    assert len(world.publisher.of_type("seats.released")) == 1
+
+
 async def test_cancel_by_other_user_is_404(world):
     reservation = await _reserved(world)
     with pytest.raises(ReservationNotFound):

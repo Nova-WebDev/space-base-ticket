@@ -28,4 +28,4 @@ class PaymentCompletedResponse(BaseModel):
 
     @classmethod
     def of(cls, reservation: Reservation) -> "PaymentCompletedResponse":
-        return cls(reservation_id=reservation.id, status="paid", payment_ref=reservation.payment.ref)
+        return cls(reservation_id=reservation.id, status="paid", payment_ref=reservation.paid_payment.ref)

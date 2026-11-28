@@ -52,7 +52,7 @@ class ReserveSeats:
         try:
             for seat in held.seats:
                 in_flight = seat
-                if not await self._seats.acquire(showtime.id, seat, held.id):
+                if not await self._acquire(showtime.id, seat, held.id):
                     in_flight = None
                     await self._roll_back(stored, acquired + [seat])
                     raise SeatsUnavailable(seat.row, seat.col)
@@ -69,6 +69,14 @@ class ReserveSeats:
 
         self._side_effects.reservation_created(held)
         return held
+
+    async def _acquire(self, showtime_id: str, seat: Seat, reservation_id: str) -> bool:
+        if await self._seats.acquire(showtime_id, seat, reservation_id):
+            return True
+        if await self._seats.owns(showtime_id, seat, reservation_id):
+            log.warning(f"[reserve] acquire of {seat.as_dict()} reported taken but {reservation_id} holds it; continuing")
+            return True
+        return False
 
     def _validate_shape(self, requested: list[Seat]) -> None:
         if not 1 <= len(requested) <= self._max_seats:

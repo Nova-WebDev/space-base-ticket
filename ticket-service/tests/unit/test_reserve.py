@@ -13,7 +13,7 @@ async def test_reserve_holds_every_seat_and_writes_a_held_entry(world):
     assert stored.status is ReservationStatus.HELD
     assert stored.amount == 3000
     assert stored.expires_at == world.clock.now_ms() + 300_000
-    assert stored.version == 1 and stored.settled is False and stored.payment is None
+    assert stored.version == 1 and stored.settled is False and stored.payments == ()
     assert set(world.held_by(reservation).values()) == {reservation.id}
 
 
@@ -70,16 +70,25 @@ async def test_lost_response_after_a_member_applied_the_cas_still_releases_that_
     assert Seat(1, 3) not in [call[1] for call in world.seats.cas_calls]
 
 
-async def test_acquire_retried_by_a_member_after_it_applied_reports_false_and_is_still_released(world):
+async def test_acquire_applied_twice_and_reported_taken_is_verified_as_owned_and_continues(world):
     world.open_showtime()
     world.seats.report_false_after_applying_acquire = Seat(1, 2)
-    with pytest.raises(SeatsUnavailable) as raised:
-        await world.reserve([(1, 1), (1, 2), (1, 3)])
-    assert raised.value.details["seat"] == {"row": 1, "col": 2}
-    assert [world.seats.value("show-1", 1, c) for c in (1, 2, 3)] == ["A", "A", "A"]
+    reservation = await world.reserve([(1, 1), (1, 2), (1, 3)])
+    assert set(world.held_by(reservation).values()) == {reservation.id}
+    assert world.status(reservation.id) is ReservationStatus.HELD
+    assert ("owns", Seat(1, 2), reservation.id, reservation.id) in world.seats.cas_calls
+    assert [call for call in world.seats.cas_calls if call[0] == "release"] == []
+
+
+async def test_seat_held_by_another_reservation_fails_the_ownership_check_and_rolls_back(world):
+    world.open_showtime()
+    world.seats.values[("show-1", Seat(1, 2))] = "someone-else"
+    with pytest.raises(SeatsUnavailable):
+        await world.reserve([(1, 1), (1, 2)])
+    assert ("owns", Seat(1, 2), "id-0001", "id-0001") in world.seats.cas_calls
+    assert world.seats.value("show-1", 1, 1) == "A"
+    assert world.seats.value("show-1", 1, 2) == "someone-else"
     assert world.reservations.entries == {}
-    releases = [call for call in world.seats.cas_calls if call[0] == "release"]
-    assert releases == [("release", Seat(1, 2), "id-0001", "A"), ("release", Seat(1, 1), "id-0001", "A")]
 
 
 async def test_release_of_the_conflicting_seat_never_touches_another_reservations_hold(world):

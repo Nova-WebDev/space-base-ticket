@@ -1,5 +1,5 @@
 from payment.core.entities.events import BROADCAST, PersistenceEvent, PersistenceEventType, SseEvent, SseEventType
-from payment.core.entities.reservation import Reservation, ReservationStatus
+from payment.core.entities.reservation import Payment, Reservation, ReservationStatus
 from payment.core.entities.seat import Seat
 from payment.core.interfaces.clock import Clock
 from payment.core.interfaces.event_publisher import EventPublisher
@@ -33,21 +33,20 @@ class SideEffects:
         self._persist(reservation)
         self._send(self._to_owner(reservation, SseEventType.RESERVATION_PAYMENT_STARTED, {"reservation_id": reservation.id, "expires_at": self._iso(reservation.expires_at)}))
 
-    def paid(self, reservation: Reservation, sold: list[Seat]) -> None:
+    def paid(self, reservation: Reservation, payment: Payment, sold: list[Seat]) -> None:
         self._persist(reservation)
         if sold:
             self._send(self._broadcast(reservation, SseEventType.SEATS_SOLD, {"seats": seat_list(sold)}))
-        self._send(self._to_owner(reservation, SseEventType.RESERVATION_PAID, {"reservation_id": reservation.id, "payment_ref": reservation.payment.ref}))
+        self._send(self._to_owner(reservation, SseEventType.RESERVATION_PAID, {"reservation_id": reservation.id, "payment_ref": payment.ref}))
 
     def expired(self, reservation: Reservation, released: list[Seat]) -> None:
         self._persist(reservation)
         self._released(reservation, released)
         self._send(self._to_owner(reservation, SseEventType.RESERVATION_EXPIRED, {"reservation_id": reservation.id}))
 
-    def payment_failed(self, reservation: Reservation, released: list[Seat]) -> None:
+    def payment_failed(self, reservation: Reservation, payment: Payment, released: list[Seat]) -> None:
         self._persist(reservation)
         self._released(reservation, released)
-        payment = reservation.payment
         self._send(self._to_owner(reservation, SseEventType.RESERVATION_PAYMENT_FAILED, {
             "reservation_id": reservation.id,
             "payment_ref": payment.ref,

@@ -43,6 +43,7 @@ class FakeReservations(ReservationRepository):
     def __init__(self):
         self.entries: dict[str, StoredReservation] = {}
         self.before_replace = None
+        self.report_lost_after_applying = 0
 
     def current(self, reservation_id: str) -> Reservation:
         return self.entries[reservation_id].reservation
@@ -62,14 +63,26 @@ class FakeReservations(ReservationRepository):
         stored = self.entries.get(new.id)
         if stored is None or stored.token is not current.token:
             return None
-        return self.put(new)
+        written = self.put(new)
+        if self.report_lost_after_applying:
+            self.report_lost_after_applying -= 1
+            return None
+        return written
+
+    async def find_written(self, written: Reservation) -> StoredReservation | None:
+        stored = self.entries.get(written.id)
+        return stored if stored is not None and stored.reservation == written else None
 
 
 class FakeSeats(SeatRepository):
     def __init__(self):
         self.values: dict[tuple[str, Seat], str] = {}
+        self.before_cas = None
 
     async def _cas(self, showtime_id, seat, expected, new) -> bool:
+        if self.before_cas is not None:
+            hook, self.before_cas = self.before_cas, None
+            await hook()
         if self.values.get((showtime_id, seat)) != expected:
             return False
         self.values[(showtime_id, seat)] = new
@@ -141,7 +154,7 @@ class World:
         now = self.clock.now_ms()
         reservation = Reservation(
             id="r-1", showtime_id="show-1", user_id=user, seats=tuple(Seat(r, c) for r, c in seats), amount=1000 * len(seats),
-            status=status, expires_at=now + expires_in, settled=False, payment=None, version=1, created_at=now, updated_at=now,
+            status=status, expires_at=now + expires_in, settled=False, payments=(), version=1, created_at=now, updated_at=now,
         )
         reservation = replace(reservation, **changes)
         self.reservations.put(reservation)

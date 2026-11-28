@@ -13,7 +13,7 @@ from tests.integration.conftest import open_showtime
 
 def _reservation(status=ReservationStatus.HELD, expires_in=60_000, settled=False, updated_ago=0, now: int | None = None) -> Reservation:
     now = int(time.time() * 1000) if now is None else now
-    return Reservation(str(uuid.uuid7()), "s", "u", (Seat(1, 1),), 10, status, now + expires_in, settled, None, 1, now, now - updated_ago)
+    return Reservation(str(uuid.uuid7()), "s", "u", (Seat(1, 1),), 10, status, now + expires_in, settled, (), 1, now, now - updated_ago)
 
 
 async def test_seat_cas_semantics_on_real_cluster(raw):
@@ -71,9 +71,32 @@ async def test_reaper_predicates_on_real_cluster(raw):
 async def test_outbox_writes_json_items_to_the_configured_ringbuffer(raw):
     name = f"persistence-events-it-{uuid.uuid4().hex[:8]}"
     ringbuffer = await raw.get_ringbuffer(name)
-    assert await ringbuffer.capacity() == 200000
+    assert await ringbuffer.capacity() == 440000
     reservation = _reservation()
     await RingbufferPersistenceOutbox(ringbuffer).add(PersistenceEvent("e-1", PersistenceEventType.CREATED, reservation, 123))
     result = await ringbuffer.read_many(0, 1, 10)
     item = json.loads(result[0])
     assert item["type"] == "reservation.created" and item["reservation"]["id"] == reservation.id and item["occurred_at"] == 123
+
+
+async def test_ownership_check_is_a_no_op_cas_on_the_real_cluster(raw):
+    showtime_id = await open_showtime(raw)
+    seats = HazelcastSeatRepository(await raw.get_map("seats"), near_cache_enabled=False)
+    seat = Seat(1, 4)
+    assert await seats.owns(showtime_id, seat, "r1") is False
+    assert await seats.acquire(showtime_id, seat, "r1") is True
+    assert await seats.owns(showtime_id, seat, "r1") is True
+    assert await seats.owns(showtime_id, seat, "r2") is False
+    assert await (await raw.get_map("seats")).get(f"{showtime_id}:1-4") == "r1"
+
+
+async def test_find_written_matches_only_the_exact_stored_bytes(raw, settings):
+    repository = HazelcastReservationRepository(await raw.get_map(settings.reservations_map))
+    created = await repository.create(_reservation())
+    paying = created.reservation.transition(ReservationStatus.PAYING, created.reservation.updated_at + 1)
+    assert await repository.find_written(paying) is None
+    assert await repository.replace(created, paying) is not None
+    found = await repository.find_written(paying)
+    assert found is not None and found.reservation == paying
+    assert await repository.find_written(paying.settle()) is None
+    assert await repository.replace(found, paying.settle()) is not None

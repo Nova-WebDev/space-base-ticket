@@ -2,6 +2,7 @@ from payment.core.entities.reservation import Reservation, ReservationStatus, St
 from payment.core.errors.errors import AlreadyPaid, ReservationExpired, ReservationNotActive
 from payment.core.interfaces.clock import Clock
 from payment.core.interfaces.reservation_repository import ReservationRepository
+from payment.core.use_cases.cas import compare_and_set
 from payment.core.use_cases.side_effects import SideEffects
 from payment.core.use_cases.transitions import OwnedReservations, SeatEffects
 
@@ -30,14 +31,14 @@ class StartPayment:
             if reservation.status is ReservationStatus.PAYING:
                 return reservation
             paying = reservation.transition(ReservationStatus.PAYING, now, expires_at=reservation.expires_at + self._extension_ms)
-            if await self._reservations.replace(stored, paying) is not None:
+            if await compare_and_set(self._reservations, stored, paying) is not None:
                 self._side_effects.payment_started(paying)
                 return paying
             stored = await self._owned.reload(reservation_id)
 
     async def _expire(self, stored: StoredReservation, now: int) -> None:
         expired = stored.reservation.transition(ReservationStatus.EXPIRED, now)
-        won = await self._reservations.replace(stored, expired)
+        won = await compare_and_set(self._reservations, stored, expired)
         if won is None:
             return
         released = await self._seat_effects.release(expired)

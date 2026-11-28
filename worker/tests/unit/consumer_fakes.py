@@ -7,7 +7,7 @@ from persistence.core.interfaces.persistence_store import PersistenceStore
 from persistence.core.interfaces.sleeper import Sleeper
 
 
-def item(reservation_id: str = "r1", version: int = 1, status: str = "held", seats=((1, 1),), payment=None, event_type: str | None = None, showtime: str = "s1") -> str:
+def item(reservation_id: str = "r1", version: int = 1, status: str = "held", seats=((1, 1),), payments=(), event_type: str | None = None, showtime: str = "s1") -> str:
     event_type = event_type or {"held": "reservation.created", "paying": "reservation.payment_started", "sold": "reservation.sold", "expired": "reservation.expired", "cancelled": "reservation.cancelled"}[status]
     return json.dumps({
         "event_id": f"e-{reservation_id}-{version}",
@@ -15,7 +15,7 @@ def item(reservation_id: str = "r1", version: int = 1, status: str = "held", sea
         "occurred_at": 1_764_230_400_000 + version,
         "reservation": {
             "id": reservation_id, "showtime_id": showtime, "user_id": "u", "seats": [list(seat) for seat in seats], "amount": 10 * len(seats),
-            "status": status, "expires_at": 1_764_230_700_000, "settled": False, "payment": payment, "version": version,
+            "status": status, "expires_at": 1_764_230_700_000, "settled": False, "payments": list(payments), "version": version,
             "created_at": 1_764_230_400_000, "updated_at": 1_764_230_400_000 + version,
         },
     })
@@ -26,7 +26,7 @@ class FakeStore(PersistenceStore):
         self.offsets: dict[str, int] = {}
         self.reservations: dict[str, dict] = {}
         self.sold: dict[tuple[str, int, int], str] = {}
-        self.payments: dict[str, tuple[str, str]] = {}
+        self.payments: dict[str, tuple[str, str, str | None]] = {}
         self.violations: list[tuple[str, dict]] = []
         self.failures_left = 0
         self.apply_calls = 0
@@ -54,11 +54,11 @@ class FakeStore(PersistenceStore):
                         double = {"showtime_id": snapshot.showtime_id, "row": row, "col": col, "sold_to": owner, "also_sold_to": snapshot.id}
                         double_sales.append(double)
                         violations.append(("double_sale", double))
-            if snapshot.payment is not None:
-                incoming = (snapshot.payment.ref, snapshot.payment.result)
-                existing = self.payments.setdefault(snapshot.id, incoming)
+            for payment in snapshot.payments:
+                incoming = (snapshot.id, payment.result, payment.reason)
+                existing = self.payments.setdefault(payment.ref, incoming)
                 if existing != incoming:
-                    violations.append(("payment_conflict", {"reservation_id": snapshot.id}))
+                    violations.append(("payment_conflict", {"payment_ref": payment.ref}))
         self.violations.extend(violations)
         self.offsets[consumer] = last_sequence if reset_offset else max(self.offsets.get(consumer, -1), last_sequence)
         return ApplyReport(len(events), double_sales, len(violations))

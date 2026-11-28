@@ -33,15 +33,32 @@ async def test_repeated_start_never_extends_twice(world):
 async def test_concurrent_start_loser_rereads_and_returns_the_winners_deadline(world):
     world.place()
 
-    async def other_start_wins(_current, _new):
+    async def other_start_wins_a_millisecond_earlier(_current, _new):
+        world.clock.advance(-1)
         await world.container.start_payment.execute("r-1", "alice")
+        world.clock.advance(1)
 
-    world.reservations.before_replace = other_start_wins
+    world.reservations.before_replace = other_start_wins_a_millisecond_earlier
     result = await world.start()
     assert result.expires_at == START_MS + HOLD_MS + EXTENSION_S * 1000
     assert world.reservations.current("r-1").version == 2
     await world.runner.run_all()
     assert world.outbox.types() == ["reservation.payment_started"]
+
+
+async def test_concurrent_starts_in_the_same_millisecond_extend_once_but_both_publish(world):
+    world.place()
+
+    async def other_start_wins_in_the_same_millisecond(_current, _new):
+        await world.container.start_payment.execute("r-1", "alice")
+
+    world.reservations.before_replace = other_start_wins_in_the_same_millisecond
+    result = await world.start()
+    assert result.expires_at == START_MS + HOLD_MS + EXTENSION_S * 1000
+    assert world.reservations.current("r-1").version == 2
+    await world.runner.run_all()
+    assert world.outbox.types() == ["reservation.payment_started", "reservation.payment_started"]
+    assert len(world.publisher.of_type("reservation.payment_started")) == 2
 
 
 async def test_start_on_sold_is_already_paid(world):

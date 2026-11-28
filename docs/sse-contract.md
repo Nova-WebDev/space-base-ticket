@@ -157,10 +157,14 @@ data: {"event":"reservation.confirmed","scope":"showtime:01a21c70-734a-73e6-96f1
 | Event | When | `meta.version` |
 |---|---|---|
 | `reservation.payment_started` (user) | the `held → paying` CAS winner | 2 on the normal path |
-| `seats.sold` (broadcast) | after `paying → sold`, listing only seats whose sell CAS succeeded | version after the sale |
-| `reservation.paid` (user) | after `paying → sold` | version after the sale |
-| `seats.released` (`reason: "expired"`) | after a late complete (`paying → expired` with refund), or a start or complete that expired a due hold | version after the expiry |
-| `reservation.payment_failed` (user) | after a late complete, and also after a payment arrives for an already ended reservation (decision D-021) | version after the refund was recorded |
-| `reservation.expired` (user) | when a start or complete found a due `held` reservation and expired it | version after the expiry |
+| `seats.sold` (broadcast) | after `held → sold` or `paying → sold` (design §5.8 step 3), listing only seats whose sell CAS succeeded | version after the sale |
+| `reservation.paid` (user) | after `held → sold` or `paying → sold` | version after the sale |
+| `seats.released` (`reason: "expired"`) | after a late complete (`held` or `paying` → `expired` with a refund), or a start that expired a due hold | version after the expiry |
+| `reservation.payment_failed` (user) | once per refunded `payment_ref`: a late complete, a new ref for an ended reservation (D-021), or a new ref for a sold reservation (D-036). `data.payment_ref` names the ref | version after the refund was recorded |
+| `reservation.expired` (user) | when a start found a due reservation and expired it | version after the expiry |
 
 Verified by e2e `test_09_sse_audiences_for_payment_events`: only Alice receives `payment_started`, `paid` and `payment_failed`, both users receive `seats.sold`, and Bob receives no `reservation.*` event.
+
+### Duplicates (Phase 6, R-31)
+
+When two actors write byte-identical entries in the same millisecond, both treat the CAS as won (design §4), and a user event (`reservation.expired`, `reservation.paid` or `reservation.payment_started`) can be published twice. The copies have different `meta.event_id` values but the same `event` and `meta.version`. `seats.*` events are never duplicated by this, because only the actor whose seat CAS succeeded lists a seat. Clients should treat a repeated `(event, meta.version)` for one reservation as a duplicate.

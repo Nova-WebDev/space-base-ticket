@@ -69,7 +69,7 @@ docker compose -f docker-compose.test.yml run --rm --build payment-service-unit
 docker compose -f docker-compose.test.yml run --rm --build worker-unit
 ```
 
-Integration and e2e tests run against a separate test stack (project `cinema-test`, a real 3-member cluster, `HOLD_SECONDS=3`). e2e includes the chaos test, which kills a member through the Docker socket.
+Integration and e2e tests run against a separate test stack (project `cinema-test`, a real 3-member cluster, `HOLD_SECONDS=3`). e2e includes the chaos test, which kills a member through the Docker socket, and a Redis outage test, which kills Redis during sales. Integration includes a full-ringbuffer test.
 
 ```sh
 docker compose -f docker-compose.test.yml up -d --build infra
@@ -90,7 +90,7 @@ docker compose up -d --build --wait
 ./loadtest/bench.sh
 ```
 
-See [`loadtest/README.md`](loadtest/README.md) for the scenarios and options, and [`docs/benchmark.md`](docs/benchmark.md) for the results.
+`bench.sh` recreates the stack for each near-cache mode and runs every scenario 3 times, sampling the Postgres consumer lag. `./loadtest/profile.sh` profiles one replica with py-spy during the seat-map scenario. See [`loadtest/README.md`](loadtest/README.md) for the scenarios and options, and [`docs/benchmark.md`](docs/benchmark.md) for the results.
 
 ## Regenerate the client walkthrough
 

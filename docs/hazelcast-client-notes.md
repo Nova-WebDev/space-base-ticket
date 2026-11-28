@@ -57,7 +57,7 @@ Module `hazelcast.predicate`. The names are **`less_or_equal`, `greater_or_equal
 
 ## 5. Ringbuffer
 
-- `persistence-events` reports `capacity() == 200000`. An empty ringbuffer has `head_sequence() == 0` and `tail_sequence() == -1`.
+- `persistence-events` reported `capacity() == 200000` (Phase 0 config; since Phase 6 it is 440000, design §3.3). An empty ringbuffer has `head_sequence() == 0` and `tail_sequence() == -1`.
 - `add(item, OVERFLOW_POLICY_FAIL)` (constant in `hazelcast.proxy.ringbuffer`) returns the new sequence.
 - With a TTL configured and the ringbuffer full of unexpired items, FAIL returns **`-1`**, does not overwrite, and leaves head and tail unchanged.
 - `read_many(start, min_count, max_count)` returns a `ReadResult`: `read_count`, `size`, `next_sequence_to_read_from`, `get_sequence(i)`, and it is iterable over items.

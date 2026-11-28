@@ -47,19 +47,19 @@ async def test_seat_map_without_near_cache_uses_one_get_all():
 
 def _reservation(**changes) -> Reservation:
     values = dict(id="r1", showtime_id="s1", user_id="u", seats=(Seat(1, 2), Seat(3, 4)), amount=20, status=ReservationStatus.HELD,
-                  expires_at=1_764_230_700_000, settled=False, payment=None, version=1, created_at=1_764_230_400_000, updated_at=1_764_230_400_000)
+                  expires_at=1_764_230_700_000, settled=False, payments=(), version=1, created_at=1_764_230_400_000, updated_at=1_764_230_400_000)
     values.update(changes)
     return Reservation(**values)
 
 
 def test_codec_round_trip_and_contract_shape():
-    reservation = _reservation(payment=Payment("pay-1", "paid", None), status=ReservationStatus.SOLD)
+    reservation = _reservation(payments=(Payment("pay-1", "paid", None, 1_764_230_500_000), Payment("pay-2", "refunded", "late", 1_764_230_600_000)), status=ReservationStatus.SOLD)
     encoded = encode_reservation(reservation)
     assert isinstance(encoded, HazelcastJsonValue)
     raw = json.loads(encoded.to_string())
     assert raw["seats"] == [[1, 2], [3, 4]]
-    assert raw["payment"] == {"ref": "pay-1", "result": "paid", "reason": None}
-    assert set(raw) == {"id", "showtime_id", "user_id", "seats", "amount", "status", "expires_at", "settled", "payment", "version", "created_at", "updated_at"}
+    assert raw["payments"] == [{"ref": "pay-1", "result": "paid", "reason": None, "recorded_at": 1_764_230_500_000}, {"ref": "pay-2", "result": "refunded", "reason": "late", "recorded_at": 1_764_230_600_000}]
+    assert set(raw) == {"id", "showtime_id", "user_id", "seats", "amount", "status", "expires_at", "settled", "payments", "version", "created_at", "updated_at"}
     assert decode_reservation(raw) == reservation
 
 
@@ -164,3 +164,71 @@ async def test_spawn_after_drain_is_refused():
     tasks.spawn(late(), "late")
     await asyncio.sleep(0)
     assert ran == [] and tasks.pending() == 0
+
+
+async def test_background_tasks_drop_new_work_at_the_cap_without_blocking():
+    tasks = BackgroundTasks(max_pending=3)
+    gate = asyncio.Event()
+    ran = []
+
+    async def stuck(index):
+        await gate.wait()
+        ran.append(index)
+
+    for index in range(10):
+        tasks.spawn(stuck(index), f"stuck {index}")
+    assert tasks.statistics() == {"pending": 3, "dropped": 7, "max_pending": 3}
+    gate.set()
+    await tasks.drain(1.0)
+    assert sorted(ran) == [0, 1, 2]
+    tasks = BackgroundTasks(max_pending=3)
+    tasks.spawn(stuck(99), "after drain")
+    assert tasks.statistics()["pending"] == 1
+    await tasks.drain(1.0)
+
+
+class SlowMap(RecordingMap):
+    def __init__(self, values: dict):
+        super().__init__(values)
+        self.gate = asyncio.Event()
+
+    async def get(self, key):
+        self.calls.append("get")
+        await self.gate.wait()
+        return self.values.get(key)
+
+
+async def test_concurrent_near_cached_seat_maps_of_one_showtime_share_one_read():
+    seats = SlowMap({"s1:1-1": "A"})
+    repository = HazelcastSeatRepository(seats, near_cache_enabled=True)
+    readers = [asyncio.create_task(repository.read_view(SHOWTIME)) for _ in range(5)]
+    await asyncio.sleep(0)
+    seats.gate.set()
+    views = await asyncio.gather(*readers)
+    assert seats.calls.count("get") == 4
+    assert all(view == views[0] for view in views)
+    await repository.read_view(SHOWTIME)
+    assert seats.calls.count("get") == 8
+
+
+async def test_a_cancelled_seat_map_reader_does_not_cancel_the_shared_read():
+    seats = SlowMap({"s1:1-1": "A"})
+    repository = HazelcastSeatRepository(seats, near_cache_enabled=True)
+    first = asyncio.create_task(repository.read_view(SHOWTIME))
+    second = asyncio.create_task(repository.read_view(SHOWTIME))
+    await asyncio.sleep(0)
+    first.cancel()
+    seats.gate.set()
+    assert (await second)[Seat(1, 1)] == "A"
+    assert seats.calls.count("get") == 4
+
+
+async def test_seat_maps_of_different_showtimes_are_read_separately():
+    seats = SlowMap({})
+    repository = HazelcastSeatRepository(seats, near_cache_enabled=True)
+    other = Showtime("s2", "T", "H", 2, 2, 10, ShowtimeStatus.OPEN)
+    readers = [asyncio.create_task(repository.read_view(SHOWTIME)), asyncio.create_task(repository.read_view(other))]
+    await asyncio.sleep(0)
+    seats.gate.set()
+    await asyncio.gather(*readers)
+    assert seats.calls.count("get") == 8

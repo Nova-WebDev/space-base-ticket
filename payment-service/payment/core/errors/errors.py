@@ -42,16 +42,11 @@ class AlreadyPaid(DomainError):
     status_code = 409
     code = "ALREADY_PAID"
 
-    def __init__(self, reservation_id: str):
-        super().__init__("reservation is already paid", {"reservation_id": reservation_id})
-
-
-class PaymentNotStarted(DomainError):
-    status_code = 409
-    code = "PAYMENT_NOT_STARTED"
-
-    def __init__(self, reservation_id: str, status: str):
-        super().__init__("payment was not started for this reservation", {"reservation_id": reservation_id, "status": status})
+    def __init__(self, reservation_id: str, payment_ref: str | None = None, amount: int | None = None, reason: str | None = None):
+        details: dict = {"reservation_id": reservation_id}
+        if payment_ref is not None:
+            details.update({"payment_ref": payment_ref, "refund": {"amount": amount, "reason": reason}})
+        super().__init__("reservation is already paid", details)
 
 
 class PaymentTooLate(DomainError):

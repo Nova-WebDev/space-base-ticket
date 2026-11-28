@@ -24,6 +24,7 @@ class PaymentSnapshot:
     ref: str
     result: str
     reason: str | None
+    recorded_at: int
 
 
 @dataclass(frozen=True)
@@ -35,7 +36,7 @@ class ReservationSnapshot:
     amount: int
     status: str
     expires_at: int
-    payment: PaymentSnapshot | None
+    payments: tuple[PaymentSnapshot, ...]
     version: int
     created_at: int
     updated_at: int
@@ -85,7 +86,6 @@ def parse_item(sequence: int, raw: str) -> PersistenceEvent:
     try:
         data = json.loads(raw)
         snapshot = data["reservation"]
-        payment = snapshot.get("payment")
         return PersistenceEvent(
             sequence=sequence,
             event_id=str(data["event_id"]),
@@ -99,7 +99,7 @@ def parse_item(sequence: int, raw: str) -> PersistenceEvent:
                 amount=int(snapshot["amount"]),
                 status=str(snapshot["status"]),
                 expires_at=int(snapshot["expires_at"]),
-                payment=None if payment is None else PaymentSnapshot(str(payment["ref"]), str(payment["result"]), payment.get("reason")),
+                payments=tuple(PaymentSnapshot(str(payment["ref"]), str(payment["result"]), payment.get("reason"), int(payment["recorded_at"])) for payment in snapshot["payments"]),
                 version=int(snapshot["version"]),
                 created_at=int(snapshot["created_at"]),
                 updated_at=int(snapshot["updated_at"]),

@@ -118,7 +118,7 @@ Owner-approved decisions (C1, C2, SSE identity, JWT audience `cinema`, port 8080
 - **Context:** the test stack's three ticket-service replicas run reapers on `reservations`. They expired or repaired probe entries while a predicate test ran (observed once: the "due" probe was expired between create and query).
 - **Choice:** `hazelcast.yaml` adds `reservations-it-*` with the same backup, eviction and index settings. The predicate adapter test uses a unique `reservations-it-<uuid>`. Tests that verify reaper *outcomes* (crash recovery) stay on `reservations` and assert only the outcome, which either reaper may produce.
 
-## D-020 `complete` on a `held` reservation: 409 PAYMENT_NOT_STARTED, and expire it if it is due — NEEDS-REVIEW
+## D-020 `complete` on a `held` reservation: 409 PAYMENT_NOT_STARTED, and expire it if it is due — SUPERSEDED by owner decision R-18 (Phase 6)
 
 - **Context:** design §5.8 step 2 says `held` gives 409 `PAYMENT_NOT_STARTED`. I5 also applies when the hold is past its deadline.
 - **Choice:** `held` and not due: 409 `PAYMENT_NOT_STARTED` with `details.status = "held"`, and nothing is recorded. `held` and due: run the expire transition first (CAS, release, settle, events), then 409 `PAYMENT_NOT_STARTED` with `details.status = "expired"`. A retry then hits the "expired without payment" branch and records a refund (409 `PAYMENT_TOO_LATE`).
@@ -192,7 +192,7 @@ Owner-approved decisions (C1, C2, SSE identity, JWT audience `cinema`, port 8080
 - **Choice:** the map name is configurable (`RESERVATIONS_MAP`, default `reservations`). The integration runners use `reservations-it-ticket` and `reservations-it-payment` (indexes from the `reservations-it-*` wildcard config, D-019), together with their own ringbuffers (D-008).
 - **Status:** after a fresh `down -v` / `up`, `ticket-service-integration` gave 11 passed and `payment-service-integration` gave 4 passed. The chaos test run after that reported no violation failure. The remaining failure was the status-code assertion (see `docs/progress.md`).
 
-## D-032 Reserve rollback also releases the seat whose acquire returned `False` — NEEDS-REVIEW
+## D-032 Reserve rollback also releases the seat whose acquire returned `False` — NEEDS-REVIEW (extended in Phase 6 by owner decision R-29: a `False` acquire is first checked for ownership)
 
 - **Context (found by chaos test 11, 2 of 18 runs before the fix):** the first space snapshot after the burst showed seats held by a reservation id that was no longer in `reservations`. While hz2 was dying, hz1 logged member-side `ReplaceIfSameOperation` invocations on `seats` with `invokeCount=7` and `ResponseAlreadySentException`. A member re-invokes an operation when its target leaves. If the dead owner had already applied `A → reservation_id` and replicated it to the backup, the retry on the promoted backup sees `reservation_id`, not `"A"`, and returns `False`. The reserve then treated the seat as taken by someone else, released only the earlier seats and removed the entry. The seat was orphaned. This is the same availability leak as D-029, but through a `False` result instead of an exception. It is not a double booking (I1 holds).
 - **Options:** (a) after a `False`, `get` the seat to check whether we own it (one extra read, still a CAS decision afterwards); (b) always include the failed seat in the rollback, releasing it with `replace_if_same(seat_key, reservation_id, "A")`; (c) keep the entry and let the reaper clean up after `HOLD_SECONDS`.
@@ -219,3 +219,79 @@ Owner-approved decisions (C1, C2, SSE identity, JWT audience `cinema`, port 8080
 - **Context:** every request, response and SSE event in the walkthrough must come from the running stack.
 - **Choice:** the script runs every step with curl (and `curl -N` listeners for alice and bob) against `BASE_URL` and writes the whole document, including the exact commands, status codes, bodies and SSE frames. The prose is fixed text in the script. To keep the expiry paths short, the capture uses a stack started with `HOLD_SECONDS=20 PAYMENT_EXTENSION_SECONDS=10`; the document states this. The script needs `curl`, `jq`, `openssl` and `docker` (to read the timings from the running containers).
 - **Why:** re-running the script refreshes the document after any API change, so it cannot drift from the system.
+
+---
+
+## Phase 6 (owner decisions on `docs/REPORT.md`)
+
+The owner approved six changes: R-30, R-18, R-17, R-29, R-13 and the Redis outage test. They are now in `docs/design.md` (§3.3, §3.4, §3.6, §4, §5.3, §5.8, §5.9, §5.10, §8, §9, §11, §12, §14). The entries below record only the points where I had to choose an interpretation.
+
+## D-036 A new `payment_ref` on a `sold` reservation is refunded and answered `409 ALREADY_PAID` — NEEDS-REVIEW
+
+- **Context:** the owner decision for R-17 says every incoming ref is recorded exactly once, as paid or refunded. Design §5.8 previously answered a different ref on `sold` with `409 ALREADY_PAID` and recorded nothing.
+- **Choice:** append `{ref, refunded, "reservation was already paid with another payment"}` with a CAS, publish `reservation.payment_failed`, and return `409 ALREADY_PAID` with `details.payment_ref` and `details.refund`. A retry with that ref replays the same body.
+- **Why:** it keeps the error code clients already know and satisfies "every ref recorded exactly once".
+
+## D-037 `payment_ref` is unique per reservation in the space and globally only in Postgres — NEEDS-REVIEW
+
+- **Context:** "payments are keyed by payment_ref (unique)". Enforcing global uniqueness in the space would need a new `payments` map with `put_if_absent`, which changes the data contract and adds a round trip to every payment.
+- **Choice:** the space enforces exactly-once per reservation (the ref list grows only by CAS, and a known ref is replayed). Postgres `payments` has `payment_ref` as its primary key. The same ref arriving for a second reservation is recorded as an `invariant_violations` row of kind `payment_conflict`, and the first row is kept.
+- **Why:** real gateway refs are unique. A reused ref across reservations is a client or gateway bug, and the alarm table catches it.
+- **Found by this choice:** the e2e suite reused fixed refs across tests and runs (`pay-7`, `pay-late`), and the alarm fired. The tests now use a unique ref per call or per run (D-044).
+
+## D-038 Entry field `payments` (a list with `recorded_at`) replaces `payment` — NEEDS-REVIEW
+
+- **Choice:** the entry has `payments: [{ref, result, reason, recorded_at}]` instead of `payment`. `GET /api/tickets/reservations/{id}` returns `payments` with `recorded_at` as ISO UTC. Postgres `payments.created_at` is `recorded_at`.
+- **Migration:** worker migration `0002` moves the `payments` primary key from `reservation_id` to `payment_ref` and indexes `reservation_id`. Entries already in a running cluster with the old `payment` field are **not** migrated. A rolling upgrade during a live sale is not supported; deploy between sales.
+
+## D-039 `complete` on a due `held` reservation behaves like a late complete — NEEDS-REVIEW
+
+- **Choice:** CAS `held → expired` with the refund appended. Events are `seats.released(expired)` and `reservation.payment_failed`, as for `paying → expired` with a refund. `reservation.expired` is not sent.
+- **Why:** it is one transition with one meaning: the money came too late.
+
+## D-040 The background-task cap drops new tasks and is shared by persistence and SSE — NEEDS-REVIEW
+
+- **Options:** (a) drop the new task; (b) drop the oldest task; (c) reject the request with 503 (backpressure); (d) separate caps for persistence and SSE.
+- **Choice:** (a), with one cap per process, `MAX_PENDING_BACKGROUND_TASKS` (default 10000). Every drop is logged at ERROR and counted (`GET /stats/tasks`, internal, port 8000, not routed by nginx).
+- **Why:** (c) would make selling depend on persistence, which design §11 rules out ("Worker down: holds and payments keep working"). (b) cancels work that is already retrying for older transitions. (d) is simpler to reason about but was not asked for.
+- **Measured consequence:** with a full ringbuffer, the stuck persistence tasks fill the cap, so SSE publishes for new transitions are dropped too, although Redis is healthy (integration `test_full_ringbuffer`: 151 of 200 reservations' tasks dropped with a cap of 50). Option (d) would keep SSE flowing; listed as a proposal in `docs/REPORT.md`.
+
+## D-041 A `persistence-events-tiny-*` ringbuffer (capacity 100) for the fill-to-capacity test — NEEDS-REVIEW
+
+- **Choice:** `hazelcast.yaml` adds a wildcard config with capacity 100 and the production TTL and overflow policy. The integration test fills it to capacity with filler items, then runs 220 reserves through a real ticket-service container (`max_pending_background_tasks = 50`) against the real cluster.
+- **Why:** filling the real 440,000-item ringbuffer would take most of the test time and evict nothing faster (TTL 600 s). The behaviour under test (`add` returns −1, retry, cap) does not depend on the capacity. Hazelcast picks the most specific wildcard; the test asserts capacity 100.
+
+## D-042 Single-flight covers every concurrent near-cached seat-map read, not only refreshes — NEEDS-REVIEW
+
+- **Context:** a replica cannot tell whether a seat-map read will be served from the near cache or trigger a refresh without doing the per-key `get`s.
+- **Choice:** in `HazelcastSeatRepository.read_view`, near-cache mode only, concurrent reads for the same showtime await one shared task (`asyncio.shield`, so a cancelled waiter does not cancel it). The near-cache-off path (`get_all`) is unchanged.
+- **Effect:** under concurrency it also coalesces reads that would have been hits, which reduces CPU per request. That goes beyond "refreshes only". It was not intended as an optimization, but the benchmark numbers include it. A joiner can receive a view started up to one read duration before its own arrival (still a view, rule 2).
+
+## D-043 Ownership re-check only for acquire; reservation CAS re-check by exact bytes — NEEDS-REVIEW
+
+- **Choice:**
+  - Seat acquire returning `False` → `SeatRepository.owns` = `replace_if_same(key, rid, rid)`.
+  - Reservation CAS returning `False` → `ReservationRepository.find_written` re-reads the entry and compares `to_string()` with the encoding of the entry this actor wrote. A core helper, `compare_and_set`, wraps every reservation transition and settle in both services.
+  - Seat release and sell results are not re-checked. A sell check would need a CAS expecting `"S"`, which I2 forbids, and a release check cannot tell "released by me twice" from "never mine".
+- **Verified duplicate (owner note):** unit tests show two actors writing identical bytes both believing they won:
+  - `test_two_reapers_writing_identical_bytes_both_believe_they_won_and_duplicate_user_events`: 2 × `reservation.expired`, 1 × `seats.released`;
+  - `test_two_identical_completes_in_the_same_millisecond_both_believe_they_won`: 2 × `reservation.paid`, 1 × `seats.sold`;
+  - `test_concurrent_starts_in_the_same_millisecond_extend_once_but_both_publish`: one extension, 2 × `payment_started`.
+  The Phase 3 test asserting a single `payment_started` for two concurrent starts in the same millisecond was split in two: a different-millisecond race (one event) and a same-millisecond race (two events, the accepted consequence).
+- **No locking added**, as instructed.
+
+## D-044 e2e payment refs are unique per call or per run — NEEDS-REVIEW
+
+- **Choice:** refs carry a per-module run id or a uuid (`f"pay-late-{RUN}"`, `_ref(label)`). The SSE payment test uses `sse-*` refs, and the purchase test uses `pay-final-*`, because `pay-{index}` with index 7 collided with `pay-7`.
+- **Why:** D-037 made a repeated ref an alarm, and the e2e fixture fails on any alarm. A test must not reuse a real gateway identifier.
+
+## D-045 Member heap measured by attaching from inside the member container — NEEDS-REVIEW
+
+- **Context:** the member image has a JDK runtime but no `jcmd`, and pulling a JDK image failed (registry errors, R-09).
+- **Choice:** a throwaway single-file Java program (`com.sun.tools.attach.VirtualMachine` → `executeJCmd("GC.run")` and `GC.heap_info`) was copied into each member and run with the member's own `java`. Not committed; method recorded in `docs/design.md` §3.3 and `docs/risks.md` R-30.
+
+## D-046 Chaos test 11 measures new-showtime visibility after the member rejoins — NEEDS-REVIEW
+
+- **Context:** in one full e2e run, right after test 11 restarted hz2, one replica answered `404 SHOWTIME_NOT_FOUND` for two newly created showtimes that the other replicas served. It recurred across two tests. The most likely mechanism: a missing showtime is near-cached as `None` while `wait_open` polls, and that replica did not receive the invalidation when the loader wrote the entry. Missing keys are near-cached (`docs/hazelcast-client-notes.md` §6).
+- **Choice:** after hz2 rejoins, test 11 creates a new showtime every second for `NEAR_CACHE_TTL_SECONDS + 5` and records, for each one, how long the slowest replica took to serve it. It asserts the worst value is at most `NEAR_CACHE_TTL_SECONDS` (the R-02 bound).
+- **Result:** not reproduced. Every probe since has been ≤ 0.12 s: 162 probes in 5 full e2e runs (57, including the 3 final runs), 3 chaos-plus-probe runs (60) and 1 kill/rejoin run (45). Recorded as R-33.

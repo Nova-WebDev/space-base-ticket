@@ -2,6 +2,8 @@ from dataclasses import replace
 
 from reservation.core.entities.reservation import Reservation, ReservationStatus
 from reservation.core.entities.seat import Seat
+import asyncio
+
 from reservation.core.use_cases.expire_due_reservations import ExpireDueReservations
 
 
@@ -9,7 +11,7 @@ def _place(world, reservation_id: str, status: ReservationStatus, seats, *, expi
     now = world.clock.now_ms()
     reservation = Reservation(
         id=reservation_id, showtime_id="show-1", user_id=user, seats=tuple(Seat(r, c) for r, c in seats), amount=1000 * len(seats),
-        status=status, expires_at=now + expires_in, settled=settled, payment=None, version=3, created_at=now - 10_000, updated_at=now - updated_ago,
+        status=status, expires_at=now + expires_in, settled=settled, payments=(), version=3, created_at=now - 10_000, updated_at=now - updated_ago,
     )
     world.reservations.put(reservation)
     return reservation
@@ -72,6 +74,55 @@ async def test_two_reapers_racing_produce_one_winner_and_one_set_of_events(world
     assert len(world.publisher.of_type("seats.released")) == 1
     assert len(world.publisher.of_type("reservation.expired")) == 1
     assert world.reservations.current(reservation.id).version == 4
+
+
+async def test_expire_cas_applied_but_reported_lost_is_treated_as_won(world):
+    world.open_showtime()
+    reservation = _place(world, "r-1", ReservationStatus.HELD, [(1, 1), (1, 2)], expires_in=0)
+    for seat in reservation.seats:
+        world.seats.values[("show-1", seat)] = "r-1"
+    world.reservations.report_lost_after_applying = 1
+    assert await world.container.expire_due_reservations.execute() == 1
+    current = world.reservations.current("r-1")
+    assert current.status is ReservationStatus.EXPIRED and current.settled is True
+    assert set(world.held_by(reservation).values()) == {"A"}
+    await world.runner.run_all()
+    assert world.outbox.types() == ["reservation.expired"]
+    assert len(world.publisher.of_type("seats.released")) == 1
+    assert len(world.publisher.of_type("reservation.expired")) == 1
+
+
+async def test_two_reapers_writing_identical_bytes_both_believe_they_won_and_duplicate_user_events(world):
+    world.open_showtime()
+    reservation = _place(world, "r-1", ReservationStatus.HELD, [(1, 1), (1, 2)], expires_in=0)
+    for seat in reservation.seats:
+        world.seats.values[("show-1", seat)] = "r-1"
+    other_replica = ExpireDueReservations(world.reservations, world.container.expire_due_reservations._transitions, world.clock)
+    a_wrote = asyncio.Event()
+    release_a = asyncio.Event()
+
+    async def b_waits_for_a(_current, _new):
+        await a_wrote.wait()
+
+    async def a_pauses_after_its_cas(operation, _seat):
+        if operation == "release" and not a_wrote.is_set():
+            a_wrote.set()
+            await release_a.wait()
+
+    world.reservations.before_replace = b_waits_for_a
+    replica_b = asyncio.create_task(other_replica.execute())
+    await asyncio.sleep(0)
+    world.seats.before_cas = a_pauses_after_its_cas
+    replica_a = asyncio.create_task(world.container.expire_due_reservations.execute())
+    assert await replica_b == 1
+    release_a.set()
+    assert await replica_a == 1
+    assert set(world.held_by(reservation).values()) == {"A"}
+    assert world.reservations.current("r-1").settled is True
+    await world.runner.run_all()
+    assert len(world.publisher.of_type("reservation.expired")) == 2
+    assert len(world.publisher.of_type("seats.released")) == 1
+    assert world.outbox.types() == ["reservation.expired", "reservation.expired"]
 
 
 async def test_reaper_does_not_touch_terminal_reservations(world):

@@ -5,6 +5,7 @@ BASE="${BASE_URL:-http://localhost:8080}"
 OUT="${OUT:-$root/docs/client-flow.md}"
 work="$(mktemp -d)"
 trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$work"' EXIT
+RUN="$(date -u +%H%M%S)"
 ALICE_TOKEN="$("$root/scripts/mint-dev-token.sh" alice)"
 BOB_TOKEN="$("$root/scripts/mint-dev-token.sh" bob)"
 step=0
@@ -111,11 +112,12 @@ export BOB_TOKEN=\$(./scripts/mint-dev-token.sh bob)
 
 1. **Identity.** Send \`X-User-Id\` on every user route. The SSE connection authenticates with the cookie \`access_token\`, an EdDSA JWT whose \`sub\` equals that same user id (see \`docs/auth.md\`). User-targeted events are routed by \`sub\`.
 2. **Open the SSE connection first**, then fetch the seat map, then apply \`seats.*\` events to it. Broadcast events are global: filter by \`data.showtime_id\` (the gateway has no topics, R-08).
-3. **SSE delivery is at most once.** Redis pub/sub drops anything published while you are disconnected, and the gateway does not replay. **After every (re)connect, re-fetch the seat map and your reservation.** Section 7 shows a missed event.
-4. **Use \`meta.version\`** to drop stale events: ignore a \`reservation.*\` event whose version is lower than the reservation version you already have.
+3. **SSE delivery is at most once.** Redis pub/sub drops anything published while you are disconnected, and the gateway does not replay. **After every (re)connect, re-fetch the seat map and your reservation.** Section 8 shows a missed event.
+4. **Use \`meta.version\`** to drop stale events: ignore a \`reservation.*\` event whose version is lower than the reservation version you already have. In rare races the same event can arrive twice, with different \`event_id\`s but the same \`event\` and \`meta.version\` (R-31): treat a repeat of that pair as a duplicate.
 5. **The seat map is a view.** It can be a few milliseconds stale. Only \`POST /reservations\` decides; a 409 \`SEATS_UNAVAILABLE\` is the authoritative answer.
-6. **202 pending** means the seats are locked to you. \`reservation.confirmed\` means the hold is also on its way to Postgres. You may start payment as soon as you have the 202. Waiting for \`reservation.confirmed\`, or polling \`GET /reservations/{id}\`, is recommended.
-7. Timestamps are ISO-8601 UTC. Money is an integer in the smallest currency unit.
+6. **202 pending** means the seats are locked to you. \`reservation.confirmed\` means the hold is also on its way to Postgres. You may pay as soon as you have the 202. Waiting for \`reservation.confirmed\`, or polling \`GET /reservations/{id}\`, is recommended. \`POST /start\` is optional: it only extends the deadline once (section 6 shows a payment without it).
+7. **Every \`payment_ref\` is recorded exactly once.** A repeated ref replays its stored answer. A new ref for a reservation that has ended, or that is already paid, is recorded as a refund and gets its own \`reservation.payment_failed\`.
+8. Timestamps are ISO-8601 UTC. Money is an integer in the smallest currency unit.
 
 EOF
 
@@ -143,8 +145,8 @@ call -X POST "$BASE/api/payments/reservations/$RID/start" -H 'X-User-Id: alice'
 call -X POST "$BASE/api/payments/reservations/$RID/start" -H 'X-User-Id: alice'
 say 'The gateway reports the money as taken, and the client completes the payment. Repeating it with the same `payment_ref` is idempotent.'
 say ''
-call -X POST "$BASE/api/payments/reservations/$RID/complete" -H 'Content-Type: application/json' -H 'X-User-Id: alice' -d '{"payment_ref":"gw-happy-1"}'
-call -X POST "$BASE/api/payments/reservations/$RID/complete" -H 'Content-Type: application/json' -H 'X-User-Id: alice' -d '{"payment_ref":"gw-happy-1"}'
+call -X POST "$BASE/api/payments/reservations/$RID/complete" -H 'Content-Type: application/json' -H 'X-User-Id: alice' -d '{"payment_ref":"gw-happy-1-'"$RUN"'"}'
+call -X POST "$BASE/api/payments/reservations/$RID/complete" -H 'Content-Type: application/json' -H 'X-User-Id: alice' -d '{"payment_ref":"gw-happy-1-'"$RUN"'"}'
 call "$BASE/api/tickets/reservations/$RID" -H 'X-User-Id: alice'
 unlisten alice
 unlisten bob 0
@@ -209,39 +211,55 @@ say ''
 listen alice "$ALICE_TOKEN"
 call -X POST "$BASE/api/tickets/showtimes/$SHOW/reservations" -H 'Content-Type: application/json' -H 'X-User-Id: alice' -d '{"seats":[{"row":3,"col":5}]}'
 RID=$(field .reservation_id)
+LATE_RID=$RID
 call -X POST "$BASE/api/payments/reservations/$RID/start" -H 'X-User-Id: alice'
 wait_s=$(( $(seconds_until "$(field .expires_at)") + 2 ))
 sleep "$wait_s"
 say "About ${wait_s} s later, after the deadline:"
 say ''
-call -X POST "$BASE/api/payments/reservations/$RID/complete" -H 'Content-Type: application/json' -H 'X-User-Id: alice' -d '{"payment_ref":"gw-late-1"}'
-call -X POST "$BASE/api/payments/reservations/$RID/complete" -H 'Content-Type: application/json' -H 'X-User-Id: alice' -d '{"payment_ref":"gw-late-1"}'
+call -X POST "$BASE/api/payments/reservations/$RID/complete" -H 'Content-Type: application/json' -H 'X-User-Id: alice' -d '{"payment_ref":"gw-late-1-'"$RUN"'"}'
+call -X POST "$BASE/api/payments/reservations/$RID/complete" -H 'Content-Type: application/json' -H 'X-User-Id: alice' -d '{"payment_ref":"gw-late-1-'"$RUN"'"}'
 call "$BASE/api/tickets/reservations/$RID" -H 'X-User-Id: alice'
 unlisten alice
 show_sse alice ALICE_TOKEN
 cat >> "$OUT" <<'EOF'
 The refund `reason` tells which actor ended the hold:
 
-- `"hold expired before payment completed"`: the payment-service found the reservation still `paying` past its deadline and expired it itself (design §5.8 step 6). The `seats.released` and `reservation.payment_failed` events come from that call.
-- `"reservation was not active when payment arrived"`: a reaper had already expired the reservation (`reservation.expired` arrived first), and the payment-service only recorded the refund (§5.8 step 4, D-021).
+- `"hold expired before payment completed"`: the payment-service found the reservation still `paying` past its deadline and expired it itself (design §5.8 step 4). The `seats.released` and `reservation.payment_failed` events come from that call.
+- `"reservation was not active when payment arrived"`: a reaper had already expired the reservation (`reservation.expired` arrived first), and the payment-service only recorded the refund (§5.8 step 5, D-021).
 
 Both are 409 `PAYMENT_TOO_LATE`, and both record a `refunded` row in Postgres `payments`. A retry with the same `payment_ref` returns the stored body.
 
 EOF
 
-say '## 6. Other failure paths'
+say '## 6. Paying without start, a second payment after a refund, a second payment after a sale'
 say ''
-say 'Missing identity, invalid seats, unknown showtime, and completing a payment that was never started:'
+say 'Payment does not require `/start`. Alice reserves and completes directly:'
+say ''
+listen alice "$ALICE_TOKEN"
+call -X POST "$BASE/api/tickets/showtimes/$SHOW/reservations" -H 'Content-Type: application/json' -H 'X-User-Id: alice' -d '{"seats":[{"row":1,"col":6}]}'
+RID=$(field .reservation_id)
+call -X POST "$BASE/api/payments/reservations/$RID/complete" -H 'Content-Type: application/json' -H 'X-User-Id: alice' -d '{"payment_ref":"gw-direct-'"$RUN"'"}'
+say 'The gateway charges Alice a second time with a different reference. The second payment is recorded and refunded; the sale stands:'
+say ''
+call -X POST "$BASE/api/payments/reservations/$RID/complete" -H 'Content-Type: application/json' -H 'X-User-Id: alice' -d '{"payment_ref":"gw-double-'"$RUN"'"}'
+call "$BASE/api/tickets/reservations/$RID" -H 'X-User-Id: alice'
+say 'A further payment for the reservation from section 5, which already ended with a refund, gets its own refund record:'
+say ''
+call -X POST "$BASE/api/payments/reservations/$LATE_RID/complete" -H 'Content-Type: application/json' -H 'X-User-Id: alice' -d '{"payment_ref":"gw-late-2-'"$RUN"'"}'
+call "$BASE/api/tickets/reservations/$LATE_RID" -H 'X-User-Id: alice'
+unlisten alice
+show_sse alice ALICE_TOKEN
+
+say '## 7. Other failure paths'
+say ''
+say 'Missing identity, invalid seats and an unknown showtime:'
 say ''
 call -X POST "$BASE/api/tickets/showtimes/$SHOW/reservations" -H 'Content-Type: application/json' -d '{"seats":[{"row":1,"col":1}]}'
 call -X POST "$BASE/api/tickets/showtimes/$SHOW/reservations" -H 'Content-Type: application/json' -H 'X-User-Id: alice' -d '{"seats":[{"row":9,"col":9}]}'
 call "$BASE/api/tickets/showtimes/00000000-0000-0000-0000-000000000000/seats"
-call -X POST "$BASE/api/tickets/showtimes/$SHOW/reservations" -H 'Content-Type: application/json' -H 'X-User-Id: alice' -d '{"seats":[{"row":1,"col":6}]}'
-RID=$(field .reservation_id)
-call -X POST "$BASE/api/payments/reservations/$RID/complete" -H 'Content-Type: application/json' -H 'X-User-Id: alice' -d '{"payment_ref":"gw-early-1"}'
-call -X DELETE "$BASE/api/tickets/reservations/$RID" -H 'X-User-Id: alice'
 
-say '## 7. SSE reconnect'
+say '## 8. SSE reconnect'
 say ''
 say "Alice's SSE connection drops. While she is disconnected, Bob reserves a seat. Alice reconnects. **The missed \`seats.held\` is not replayed.** Alice must re-fetch the seat map (and her reservation, if she has one) to catch up."
 say ''

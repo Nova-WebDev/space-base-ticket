@@ -13,7 +13,8 @@ from persistence.infrastructure.data.postgres_store import PostgresPersistenceSt
 from persistence.infrastructure.hazelcast.ringbuffer_source import AsyncioSleeper, RingbufferEventSource
 from tests.unit.consumer_fakes import item
 
-PAID = {"ref": "pay-1", "result": "paid", "reason": None}
+PAID = {"ref": "pay-1", "result": "paid", "reason": None, "recorded_at": 1_764_230_500_000}
+REFUND = {"ref": "pay-2", "result": "refunded", "reason": "reservation was already paid with another payment", "recorded_at": 1_764_230_600_000}
 
 
 async def _showtime(pg) -> str:
@@ -37,17 +38,19 @@ async def test_version_guard_duplicates_and_payments_on_postgres(settings, pg):
     rid = str(uuid.uuid7())
     subject, engine = await _consumer(settings, source=object())
     try:
-        batch = [item(rid, 1, "held", showtime=showtime_id), item(rid, 3, "sold", seats=((1, 1), (1, 2)), payment=PAID, showtime=showtime_id),
-                 item(rid, 2, "paying", showtime=showtime_id), item(rid, 3, "sold", seats=((1, 1), (1, 2)), payment=PAID, showtime=showtime_id)]
+        batch = [item(rid, 1, "held", showtime=showtime_id), item(rid, 3, "sold", seats=((1, 1), (1, 2)), payments=(PAID,), showtime=showtime_id),
+                 item(rid, 2, "paying", showtime=showtime_id), item(rid, 3, "sold", seats=((1, 1), (1, 2)), payments=(PAID,), showtime=showtime_id),
+                 item(rid, 4, "sold", seats=((1, 1), (1, 2)), payments=(PAID, REFUND), showtime=showtime_id)]
         await subject.apply(ReadBatch(list(enumerate(batch))))
     finally:
         await engine.dispose()
     row = await pg.fetchrow("SELECT status, version, seats FROM reservations WHERE id = $1", rid)
-    assert (row["status"], row["version"]) == ("sold", 3)
+    assert (row["status"], row["version"]) == ("sold", 4)
     assert json.loads(row["seats"]) == [[1, 1], [1, 2]]
     assert await pg.fetchval("SELECT count(*) FROM sold_seats WHERE reservation_id = $1", rid) == 2
-    assert tuple(await pg.fetchrow("SELECT payment_ref, result FROM payments WHERE reservation_id = $1", rid)) == ("pay-1", "paid")
-    assert await pg.fetchval("SELECT last_sequence FROM consumer_offsets WHERE name = $1", settings.consumer_name) == 3
+    payments = [tuple(r) for r in await pg.fetch("SELECT payment_ref, result, reason FROM payments WHERE reservation_id = $1 ORDER BY payment_ref", rid)]
+    assert payments == [("pay-1", "paid", None), ("pay-2", "refunded", REFUND["reason"])]
+    assert await pg.fetchval("SELECT last_sequence FROM consumer_offsets WHERE name = $1", settings.consumer_name) == 4
     assert await pg.fetchval("SELECT count(*) FROM invariant_violations") == 0
 
 

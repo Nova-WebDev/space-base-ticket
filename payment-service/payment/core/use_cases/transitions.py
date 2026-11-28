@@ -6,6 +6,7 @@ from payment.core.entities.seat import Seat
 from payment.core.errors.errors import ReservationNotFound
 from payment.core.interfaces.reservation_repository import ReservationRepository
 from payment.core.interfaces.seat_repository import SeatRepository
+from payment.core.use_cases.cas import compare_and_set
 
 log = logging.getLogger("payment-service")
 
@@ -45,7 +46,7 @@ class SeatEffects:
         for _ in range(SETTLE_ATTEMPTS):
             if current is None or current.reservation.settled or current.reservation.status.is_active:
                 return current
-            settled = await self._reservations.replace(current, current.reservation.settle())
+            settled = await compare_and_set(self._reservations, current, current.reservation.settle())
             if settled is not None:
                 return settled
             current = await self._reservations.get(stored.reservation.id)

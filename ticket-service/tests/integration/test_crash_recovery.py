@@ -26,7 +26,7 @@ async def test_crash_mid_reserve_is_cleaned_up_by_the_reaper(raw, replica_a, set
     reservation_id = str(uuid.uuid7())
     now = int(time.time() * 1000)
     entry = {"id": reservation_id, "showtime_id": showtime_id, "user_id": "alice", "seats": [[1, 1], [1, 2], [1, 3]], "amount": 3000,
-             "status": "held", "expires_at": now + 300, "settled": False, "payment": None, "version": 1, "created_at": now, "updated_at": now}
+             "status": "held", "expires_at": now + 300, "settled": False, "payments": [], "version": 1, "created_at": now, "updated_at": now}
     await reservations.set(reservation_id, HazelcastJsonValue(json.dumps(entry)))
     assert await seats.replace_if_same(f"{showtime_id}:1-1", "A", reservation_id)
     assert await seats.replace_if_same(f"{showtime_id}:1-2", "A", reservation_id)
@@ -47,7 +47,7 @@ async def test_crash_between_state_cas_and_seat_effects_is_repaired(raw, replica
     now = int(time.time() * 1000)
     old = now - settings.settle_grace_ms - 1
     entry = {"id": reservation_id, "showtime_id": showtime_id, "user_id": "alice", "seats": [[2, 1], [2, 2]], "amount": 2000,
-             "status": "sold", "expires_at": now + 10_000, "settled": False, "payment": {"ref": "p", "result": "paid", "reason": None},
+             "status": "sold", "expires_at": now + 10_000, "settled": False, "payments": [{"ref": "p", "result": "paid", "reason": None, "recorded_at": old}],
              "version": 3, "created_at": old, "updated_at": old}
     await reservations.set(reservation_id, HazelcastJsonValue(json.dumps(entry)))
     await seats.put(f"{showtime_id}:2-1", reservation_id)

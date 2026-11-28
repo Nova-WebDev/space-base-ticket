@@ -72,7 +72,7 @@ async def test_get_and_cancel_flow(api, world):
     reservation = await world.reserve([(1, 1)])
     read = await api.get(f"/api/tickets/reservations/{reservation.id}", headers={"X-User-Id": "alice"})
     assert read.status_code == 200
-    assert read.json()["status"] == "held" and read.json()["payment"] is None
+    assert read.json()["status"] == "held" and read.json()["payments"] == []
     assert (await api.get(f"/api/tickets/reservations/{reservation.id}", headers={"X-User-Id": "bob"})).status_code == 404
     cancelled = await api.delete(f"/api/tickets/reservations/{reservation.id}", headers={"X-User-Id": "alice"})
     assert cancelled.status_code == 200

@@ -94,6 +94,9 @@ class FakeSeats(SeatRepository):
             return False
         return result
 
+    async def owns(self, showtime_id: str, seat: Seat, reservation_id: str) -> bool:
+        return await self._cas("owns", showtime_id, seat, reservation_id, reservation_id)
+
     async def release(self, showtime_id: str, seat: Seat, reservation_id: str) -> bool:
         if self.fail_on_release == seat:
             raise ConnectionError("member unreachable during release")
@@ -108,6 +111,7 @@ class FakeReservations(ReservationRepository):
         self.entries: dict[str, StoredReservation] = {}
         self.log = log if log is not None else []
         self.before_replace = None
+        self.report_lost_after_applying = 0
 
     def current(self, reservation_id: str) -> Reservation | None:
         stored = self.entries.get(reservation_id)
@@ -132,7 +136,15 @@ class FakeReservations(ReservationRepository):
         stored = self.entries.get(new.id)
         if stored is None or stored.token is not current.token:
             return None
-        return self.put(new)
+        written = self.put(new)
+        if self.report_lost_after_applying:
+            self.report_lost_after_applying -= 1
+            return None
+        return written
+
+    async def find_written(self, written: Reservation) -> StoredReservation | None:
+        stored = self.entries.get(written.id)
+        return stored if stored is not None and stored.reservation == written else None
 
     async def remove(self, current: StoredReservation) -> bool:
         self.log.append(("remove", current.reservation.id))

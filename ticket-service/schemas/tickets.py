@@ -73,6 +73,7 @@ class PaymentResponse(BaseModel):
     ref: str
     result: str
     reason: str | None
+    recorded_at: str
 
 
 class ReservationResponse(BaseModel):
@@ -82,11 +83,10 @@ class ReservationResponse(BaseModel):
     amount: int
     status: str
     expires_at: str
-    payment: PaymentResponse | None
+    payments: list[PaymentResponse]
 
     @classmethod
     def of(cls, reservation: Reservation) -> "ReservationResponse":
-        payment = reservation.payment
         return cls(
             reservation_id=reservation.id,
             showtime_id=reservation.showtime_id,
@@ -94,7 +94,7 @@ class ReservationResponse(BaseModel):
             amount=reservation.amount,
             status=reservation.status.value,
             expires_at=ms_to_iso(reservation.expires_at),
-            payment=None if payment is None else PaymentResponse(ref=payment.ref, result=payment.result, reason=payment.reason),
+            payments=[PaymentResponse(ref=payment.ref, result=payment.result, reason=payment.reason, recorded_at=ms_to_iso(payment.recorded_at)) for payment in reservation.payments],
         )
 
 

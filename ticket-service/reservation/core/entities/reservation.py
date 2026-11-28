@@ -25,6 +25,7 @@ class Payment:
     ref: str
     result: str
     reason: str | None
+    recorded_at: int
 
 
 @dataclass(frozen=True)
@@ -37,7 +38,7 @@ class Reservation:
     status: ReservationStatus
     expires_at: int
     settled: bool
-    payment: Payment | None
+    payments: tuple[Payment, ...]
     version: int
     created_at: int
     updated_at: int
@@ -54,7 +55,7 @@ class Reservation:
             status=ReservationStatus.HELD,
             expires_at=now_ms + hold_ms,
             settled=False,
-            payment=None,
+            payments=(),
             version=1,
             created_at=now_ms,
             updated_at=now_ms,

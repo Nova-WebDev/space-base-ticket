@@ -139,3 +139,42 @@ Bugs found in this phase and fixed:
 - `bench.sh` running the "near cache off" mode with the near cache on (caught by the near-cache counters; the run was discarded).
 
 Commit: see `git log` ("Phase 5: chaos, benchmark, docs").
+
+## Phase 6 — Owner decisions on REPORT.md
+
+**Status:** done. Autonomous mode. Every owner decision is in `docs/design.md`, and every interpretation I had to choose is recorded (D-036 to D-046).
+
+Built:
+- **R-30, ringbuffer.**
+  - Measured the mean serialized event (422.1 B over 13,930 real events) and the member heap per stored item (485–495 B, 150,000 items, `GC.run` + `GC.heap_info` via attach).
+  - Capacity 440,000 and TTL 600 s keep the ringbuffer at ≤ 25 % of the 1 GiB heap (worst case 24.6 %). The maximum sustained rate is 733 events/s.
+  - Background tasks are capped per process (`MAX_PENDING_BACKGROUND_TASKS`, drop new work, `GET /stats/tasks`).
+  - Fill-to-capacity integration test.
+- **R-18:** `PAYMENT_NOT_STARTED` is removed. `complete` on `held` sells it, or expires it with a refund if it is due.
+- **R-17:**
+  - `payments` list on the entry; every `payment_ref` is recorded once; a second ref after a refund gets its own refund and event; a new ref on a sold reservation is refunded with 409 `ALREADY_PAID`.
+  - Worker migration `0002` keys `payments` by `payment_ref`; the consumer inserts every ref, and conflicts become violations.
+- **R-29:** a `False` seat acquire is re-checked with `replace_if_same(key, rid, rid)`. A `False` reservation CAS is re-checked by exact stored bytes (`compare_and_set`, both services). Duplicate events from identical bytes were verified by tests and documented (R-31).
+- **R-13:** single-flight seat-map reads per showtime per replica, and a py-spy profile of the 500-seat scenario.
+- **Redis outage e2e test.**
+- **Benchmark:** a fresh cluster per mode, 3 runs per mode, consumer lag sampled during every run; `docs/benchmark.md` replaced.
+- **Chaos test 11** also measures new-showtime visibility after the member rejoins (D-046, R-33).
+- **Docs:**
+  - `docs/client-flow.md` regenerated from the live stack, with a new section 6 for the payment paths;
+  - `docs/api.md` payment and reservation examples re-captured;
+  - `docs/sse-contract.md`, `docs/hazelcast-client-notes.md`, `docs/risks.md` (R-31 to R-35), `README.md`, `loadtest/README.md`.
+
+Tests (final run on a fresh test stack):
+- `ticket-service-unit` **89 passed** (81 → 89); `payment-service-unit` **44 passed** (37 → 44); `worker-unit` **66 passed** (64 → 66).
+- `ticket-service-integration` **15 passed** (12 → 15: full ringbuffer, ownership CAS, `find_written`); `payment-service-integration` **4 passed**; `worker-integration` **13 passed** (12 → 13: payments primary key and migration version).
+- `e2e` **24 passed** in each of 3 consecutive runs (90.40 s, 89.95 s, 90.94 s). It is 20 → 24 with the 3 payments-by-ref tests and the Redis outage test.
+- **Chaos test 11** in the final runs: slowest request 9.45–10.51 s; after the rejoin, every new showtime was served by all replicas within 0.11–0.12 s.
+- **Redis outage:** 10 of 10 purchases succeeded (202/200/200), the slowest in 16–17 ms; SSE recovered after Redis returned.
+
+Changed or split tests (behaviour changed by owner decisions, not weakened):
+- `test_complete_without_start_*` (expected 409 `PAYMENT_NOT_STARTED`) were replaced by tests that a held reservation sells, or is refunded if due.
+- `test_acquire_retried_by_a_member_after_it_applied_reports_false_and_is_still_released` (expected 409) was replaced by `..._is_verified_as_owned_and_continues` (R-29 decision).
+- `test_concurrent_start_loser_rereads_and_returns_the_winners_deadline` was split into a different-millisecond race (one event) and a same-millisecond race (one extension, two events; R-31).
+- e2e payment refs were made unique (D-044) after the new global key exposed reuse.
+
+Commit: see `git log` ("Phase 6: owner decisions").

@@ -1,63 +1,112 @@
 # Benchmark
 
-Design §15. Scripts and exact commands: `loadtest/README.md`. Raw output of the run reported here: `loadtest/results/final/` (k6 JSON summaries, k6 logs, near-cache statistics before and after every scenario, per-request CSV of the TTL scenario, `summary.md`).
+Design §15. The scripts and exact commands are in `loadtest/README.md`. The raw output of the runs reported here is in `loadtest/results/final/`:
+- k6 JSON summaries and logs;
+- near-cache and background-task statistics before and after every scenario;
+- consumer-lag series (`*.lag.csv`);
+- the per-request CSV of the TTL scenarios;
+- the py-spy profile;
+- `summary.md`.
+
+These numbers replace the Phase 5 numbers. The Phase 5 runs had a full persistence ringbuffer (R-30) and no single-flight, so they are not comparable; they remain in git history (`e92adaf`).
 
 ## Machine and setup
 
 - AMD Ryzen AI 9 HX 370 (12 cores, 24 threads, up to 5.16 GHz), 62 GiB RAM, Fedora, Linux 6.19.10, Docker 29.7.2 (overlayfs).
-- Everything runs on this one host: the full `docker-compose.yml` stack (3 Hazelcast 5.7.0 members with 1 GiB heap each, 3 ticket-service replicas, payment-service, worker, Postgres 17, Redis, sse-gateway, nginx) **and** the k6 load generator (v2.4.0, in Docker on the compose network). No CPU limits are set. k6 competes with the system under test for the same CPUs, so the numbers are a lower bound for a multi-host deployment and are not comparable to one.
-- Every request goes through nginx, like a client's.
-- Production timings (`HOLD_SECONDS=300`, reaper every 1 s, `NEAR_CACHE_TTL_SECONDS=10`). Each ticket-service replica is a single uvicorn process with uvloop and one Hazelcast client.
-- `loadtest/bench.sh` ran each mode on freshly recreated ticket-service replicas (empty near caches). It checked that all three replicas ran with the intended `NEAR_CACHE_ENABLED`.
-- **One run per mode.** The only same-mode repeat is the near-cache-on half of the discarded first run (see the end of this document), which ran with the near cache really on. Same mode, two runs: seat map 360.8 / 352.3 req/s, p50 68.26 / 86.73 ms, p99 431.81 / 493.28 ms; hot hall 1475.8 / 1320.7 req/s; spread 1910.8 / 1876.2 req/s; TTL p50 33.22 / 34.18 ms. Run-to-run variation is therefore up to about 11 % in throughput and 27 % in p50.
+- Everything runs on this one host: the full `docker-compose.yml` stack **and** the k6 load generator (v2.4.0, in Docker on the compose network).
+  - The stack is 3 Hazelcast 5.7.0 members with 1 GiB heap each, 3 ticket-service replicas, payment-service, worker, Postgres 17, Redis, sse-gateway and nginx.
+  - No CPU limits are set. k6 competes with the system under test for the same CPUs, so the numbers are a lower bound for a multi-host deployment and are not comparable to one.
+- Every request goes through nginx, like a client's. Each ticket-service replica is a single uvicorn process with uvloop and one Hazelcast client.
+- Production timings: `HOLD_SECONDS=300`, reaper every 1 s, `NEAR_CACHE_TTL_SECONDS=10`, ringbuffer capacity 440,000 with a 600 s TTL.
+- **A fresh cluster per mode** (`docker compose down -v` and `up`), then **3 runs per mode** on that cluster. `bench.sh` checked that all three replicas ran with the intended `NEAR_CACHE_ENABLED`.
+- Single-flight seat-map reads (D-042) are active in the near-cache-on mode.
 
-## Persistence was saturated during the reported run (R-30)
+## Results, per run
 
-Both benchmark runs used the same Hazelcast cluster. Together they wrote more than the 200,000 items the `persistence-events` ringbuffer holds for its 1 h TTL (capacity 200000, overflow `FAIL`). After the runs the ringbuffer was full (head 0, tail 199999), and 25,942 reservations were stuck `held` in Postgres. The exact moment it filled was not recorded. The first (discarded) run alone created about 130,000 reservations, so the ringbuffer was most likely full for most or all of the reported run. In that state every background `add` fails and is retried with backoff. The request-path numbers below therefore include that retry load, not a working persistence path. Postgres throughput and lag were not measured.
+- `http errors` counts statuses other than the expected ones (200 for reads; 202 or 409 for reserve).
+- Latency is the k6 `http_req_duration` of the measured requests. `req/s` = requests ÷ measured window.
+- Hits and misses are the change in the `seats` near-cache counters, summed over the three replicas. A miss is a network `get` to a member.
+- `dropped` is the change in background tasks dropped at the cap, summed over the replicas (design §5.10).
+- The lag columns read: events added to the ringbuffer during the scenario / maximum consumer lag in events / mean lag while k6 ran / seconds from the end of k6 until the lag was 0. The lag is the ringbuffer tail minus the consumer's stored offset, sampled every 0.5 s.
 
-## Results
+| scenario | mode, run | requests | window s | req/s | p50 ms | p95 ms | p99 ms | max ms | http errors | status counts | hits / misses | dropped | events / max lag / mean lag / drain s |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| seat map, 500 seats, 50 VUs | on, r1 | 36854 | 30.1 | 1225.1 | 33.36 | 84.97 | 103.95 | 173.78 | 0.00% | | 3414000 / 6000 | 0 | 0 / 0 / 0 / 0.0 |
+| | on, r2 | 35573 | 30.1 | 1182.4 | 34.09 | 90.34 | 107.97 | 156.98 | 0.00% | | 3290000 / 6000 | 0 | 0 / 0 / 0 / 0.0 |
+| | on, r3 | 35387 | 30.1 | 1177.5 | 33.71 | 93.17 | 110.43 | 138.82 | 0.00% | | 3221000 / 6000 | 0 | 0 / 0 / 0 / 0.0 |
+| | off, r1 | 7517 | 30.3 | 248.2 | 77.10 | 577.24 | 618.74 | 677.23 | 0.00% | | — | 0 | 0 / 0 / 0 / 0.0 |
+| | off, r2 | 7460 | 30.3 | 246.2 | 40.09 | 598.86 | 633.59 | 668.76 | 0.00% | | — | 0 | 0 / 0 / 0 / 0.0 |
+| | off, r3 | 7548 | 30.2 | 249.5 | 46.50 | 583.72 | 608.81 | 653.47 | 0.00% | | — | 0 | 0 / 0 / 0 / 0.0 |
+| reserve, hot 50-seat hall, 1–4 seats, 202s cancelled, 50 VUs | on, r1 | 39289 | 30.1 | 1306.4 | 22.31 | 85.61 | 109.12 | 168.13 | 0.00% | 202=11493, 409=27796 | 0 / 50 | 0 | 22986 / 120 / 31 / 0.0 |
+| | on, r2 | 42489 | 30.1 | 1412.5 | 20.41 | 81.90 | 103.40 | 158.18 | 0.00% | 202=12417, 409=30072 | 0 / 50 | 0 | 24834 / 132 / 31 / 0.0 |
+| | on, r3 | 41544 | 30.1 | 1382.1 | 20.66 | 81.97 | 103.17 | 161.73 | 0.00% | 202=12077, 409=29467 | 0 / 50 | 0 | 24154 / 151 / 26 / 0.0 |
+| | off, r1 | 41361 | 30.0 | 1376.7 | 20.58 | 82.65 | 101.71 | 153.85 | 0.00% | 202=12481, 409=28880 | — | 0 | 24962 / 558 / 57 / 0.0 |
+| | off, r2 | 44943 | 30.0 | 1495.7 | 18.89 | 78.94 | 98.10 | 169.68 | 0.00% | 202=13570, 409=31373 | — | 0 | 27140 / 372 / 66 / 0.0 |
+| | off, r3 | 45060 | 30.1 | 1498.9 | 18.72 | 77.62 | 97.36 | 154.56 | 0.00% | 202=13566, 409=31494 | — | 0 | 27132 / 310 / 60 / 0.0 |
+| reserve, 40 halls, 20000 distinct single seats, 50 VUs | on, r1 | 20000 | 10.7 | 1872.8 | 19.28 | 78.95 | 95.28 | 126.68 | 0.00% | 202=20000 | 0 / 25000 | 0 | 20000 / 10228 / 4995 / 1.5 |
+| | on, r2 | 20000 | 10.9 | 1834.4 | 19.82 | 77.09 | 95.55 | 120.44 | 0.00% | 202=20000 | 0 / 25000 | 0 | 20000 / 9356 / 4494 / 1.5 |
+| | on, r3 | 20000 | 12.5 | 1598.7 | 23.15 | 86.98 | 116.65 | 256.97 | 0.00% | 202=20000 | 0 / 25000 | 0 | 42092 / 22952 / 10704 / 16.6 |
+| | off, r1 | 20000 | 10.0 | 1996.4 | 18.13 | 70.28 | 86.86 | 122.54 | 0.00% | 202=20000 | — | 0 | 20000 / 10205 / 5049 / 1.0 |
+| | off, r2 | 20000 | 10.1 | 1975.7 | 16.96 | 74.12 | 89.14 | 137.90 | 0.00% | 202=20000 | — | 0 | 20000 / 10568 / 4969 / 2.0 |
+| | off, r3 | 20000 | 11.0 | 1820.7 | 18.61 | 76.74 | 92.70 | 211.35 | 0.00% | 202=20000 | — | 0 | 45281 / 26545 / 10615 / 19.1 |
+| seat map, 2500 seats, constant 20 req/s | on, r1 | 901 | 45.0 | 20.0 | 34.02 | 80.49 | 119.00 | 201.30 | 0.00% | | 2215000 / 37500 | 0 | 0 / 0 / 0 / 0.0 |
+| | on, r2 | 901 | 45.0 | 20.0 | 33.11 | 80.74 | 116.76 | 189.76 | 0.00% | | 2215000 / 37500 | 0 | 0 / 0 / 0 / 0.0 |
+| | on, r3 | 900 | 45.0 | 20.0 | 33.94 | 89.63 | 120.38 | 201.22 | 0.00% | | 2212500 / 37500 | 0 | 0 / 0 / 0 / 0.0 |
+| | off, r1 | 901 | 45.0 | 20.0 | 43.37 | 74.75 | 88.74 | 99.49 | 0.00% | | — | 0 | 0 / 0 / 0 / 0.0 |
+| | off, r2 | 901 | 45.0 | 20.0 | 42.96 | 72.54 | 85.60 | 100.81 | 0.00% | | — | 0 | 0 / 0 / 0 / 0.0 |
+| | off, r3 | 901 | 45.0 | 20.0 | 42.74 | 74.03 | 88.37 | 102.57 | 0.00% | | — | 0 | 0 / 0 / 0 / 0.0 |
 
-`http errors` counts statuses other than the expected ones (200 for reads; 202 or 409 for reserve). Latency is the k6 `http_req_duration` of the measured requests only. `req/s` = requests ÷ measured window. The near-cache columns are the change in the `seats` near-cache counters summed over the three replicas, from `GET /stats/near-cache`. A miss is a network `get` to a member.
+Notes:
+- The reserve scenarios do not read `seats` through the near cache. Their misses (50; 25000 = 40 × 625) are the seat-map reads in k6 `setup()` that wait for each hall to open.
+- `expirations` stays 0 in the client counters even when entries expire; an expired entry counts as a miss on the next `get`.
+- **Run 3 of the spread scenario** also carries the expiry events of run 1's 20,000 holds. They were created with `HOLD_SECONDS=300` about 5 minutes earlier, and the reapers expired them during run 3. That accounts for the 42,092 and 45,281 events (20,000 created + about 22,000–25,000 expired), the higher lag and the longer drain.
 
-| scenario | near cache | requests | window s | req/s | p50 ms | p95 ms | p99 ms | max ms | http errors | status counts | seats near-cache delta |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| seat map, 500 seats, 50 VUs | on | 10631 | 30.2 | 352.3 | 86.73 | 368.88 | 493.28 | 725.64 | 0.00% | | hits=6218609, misses=26391 |
-| seat map, 500 seats, 50 VUs | off | 7559 | 30.2 | 249.9 | 50.90 | 579.31 | 617.38 | 655.18 | 0.00% | | (no near cache) |
-| reserve, hot hall (50 seats, 1–4 seats each, 202s cancelled), 50 VUs | on | 39698 | 30.1 | 1320.7 | 22.99 | 80.81 | 109.94 | 212.07 | 0.00% | 202=11533, 409=28165 | hits=0, misses=50 |
-| reserve, hot hall | off | 41267 | 30.1 | 1372.2 | 20.25 | 82.21 | 107.94 | 249.10 | 0.00% | 202=12420, 409=28847 | (no near cache) |
-| reserve, 40 halls, 20000 distinct single seats, 50 VUs | on | 20000 | 10.7 | 1876.2 | 20.24 | 75.28 | 91.13 | 116.73 | 0.00% | 202=20000 | hits=0, misses=25000 |
-| reserve, 40 halls | off | 20000 | 11.0 | 1811.8 | 20.24 | 77.74 | 97.41 | 173.88 | 0.00% | 202=20000 | (no near cache) |
-| seat map, 2500 seats, constant 20 req/s | on | 901 | 45.1 | 20.0 | 34.18 | 83.97 | 115.80 | 181.56 | 0.00% | | hits=2215000, misses=37500 |
-| seat map, 2500 seats, constant 20 req/s | off | 901 | 45.0 | 20.0 | 47.58 | 166.79 | 185.85 | 211.70 | 0.00% | | (no near cache) |
+## Seat-map network calls and the near-cache TTL (design §2, R-13, R-14)
 
-Notes on the counters:
-- The reserve scenarios do not read `seats` through the near cache. Their `misses` (50, and 25000 = 40 × 625) are the seat-map reads in k6 `setup()` that wait for each hall to open. Reserve touches the near cache only for `showtimes.get`.
-- The hot-hall 202 count includes the immediate cancel of every 202 (the `DELETE` latency is not in the table; it is in `reserve_hot-*.json` as `http_req_duration{name:cancel}`).
-- `expirations` stayed 0 in every run, although entries did expire. The client counts an expired entry as a miss on the next `get`.
+- **500 seats, 50 VUs, near cache on:** 6,000 misses in every run, which is 500 seats × 3 replicas × 4 refreshes (cold at t = 0, then every 10 s across the 5 s warm-up plus the 30 s window). 99.8 % of lookups were hits (3,414,000 / 3,420,000 in r1).
+  - Before single-flight (Phase 5) the same scenario showed 26,391 misses: several concurrent requests refreshed the same expired keys.
+  - **Between TTL refreshes the seat map made zero network calls.**
+- **2500 seats, 20 req/s, near cache on:** 37,500 misses in each run = 2500 × 3 × 5 (cold, then 10, 20, 30 and 40 s). The TTL refresh costs 750 member `get`s per second for one 2500-seat hall, whether or not anything changed (R-14).
+- **Cold seat map** (the first read of a new 2500-seat showtime on each replica, near cache on). The first 6 requests per run, in ms:
+  - r1: 150.1, 116.2, 31.9, 36.9, 201.3, 84.8
+  - r2: 100.8, 173.9, 66.5, 125.9, 41.5, 45.8
+  - r3: 128.8, 101.5, 35.9, 106.9, 106.7, 82.2
+  The run medians were 33–34 ms.
+- **TTL refresh spikes** (near cache on), as requests slower than 3 × median:
+  - 15, 17 and 20 per run.
+  - The large majority fall within 0.5 s of a TTL boundary (offsets 10.1–10.3, 20.2–20.5, 30.2–30.7 and 40.2–40.9 s), at 103–201 ms.
+  - A few fall outside the boundaries, at 101–120 ms (offsets 11.3, 12.8, 14.0, 18.7, 24.8, 35.1, 35.2 and 42.1 s).
+- **Near cache off, same load:** every request is one `get_all` of 2500 keys. 0 requests were slower than 3 × median, and the max was 99.49–102.57 ms. The near-cache-off mode therefore had a higher median (42.74–43.37 ms against 33.11–34.02 ms) but a lower p99 (85.60–88.74 ms against 116.76–120.38 ms) and max at this rate, because it has no refresh spikes.
 
-## Seat-map network calls (design §2)
+## Postgres consumer lag
 
-- Constant-rate 2500-seat map, near cache on: 2,215,000 hits and 37,500 misses = 98.3 % of seat lookups served in-process. 37,500 = 2500 seats × 3 replicas × 5. That is exactly one full refresh per replica at t = 0 (cold), 10, 20, 30 and 40 s. **Between TTL refreshes the seat map made zero network calls. Every 10 s each replica re-read every seat once.**
-- Closed-model 500-seat map with 50 concurrent VUs, near cache on: 6,218,609 hits and 26,391 misses (99.6 %). With 50 requests in flight, several requests on the same replica can miss the same expired keys at once. 26,391 is about 3.5 × the 7,500 of one refresh per replica per 10 s over the 5 s warm-up plus 30 s window. The duplicate refreshes were not measured separately.
+- **Hot hall** (22,986–27,140 events per 30 s run, about 760–900 events/s): the maximum lag was 120–151 events with the near cache on and 310–558 with it off. The mean lag was 26–31 and 57–66 events. The lag was 0 at the first sample after k6 ended.
+- **Spread** (20,000 events in about 10–11 s, about 1,800–2,000 events/s): the maximum lag was 9,356–10,568 events, and the mean was 4,494–5,049 while load ran. The consumer reached lag 0 1.0–2.0 s after k6 ended.
+- **Spread run 3** (with the extra expiry burst): the maximum lag was 22,952 and 26,545 events, and the drain took 16.6 and 19.1 s.
+- No background task was dropped in any run (0 at the cap). Outbox retries were not counted. The largest scenario wrote 45,281 events against a capacity of 440,000.
 
-## Near-cache TTL cost (R-13, R-14)
+## Profile of one replica during the 500-seat scenario (near cache on)
 
-From `ttl-nc-true.csv` (2500 seats, about 6.7 req/s per replica, median 34.18 ms):
+py-spy (latest from PyPI at run time) in blocking mode, `--idle`, 100 Hz for 30 s, on `cinema-ticket-service-1`, during a separate seat-map run. That run measured 1203.5 req/s overall, p50 33.97 ms and p99 113.70 ms, with profiling overhead on one of the three replicas. Raw stacks: `profile-seatmap.txt`; table: `profile-seatmap.md`.
 
-- **Cold seat map** (the first read of a new showtime on each replica, all 2500 keys missing): the first 6 requests took 107.3, 178.2, 64.0, 44.2, 181.6 and 68.8 ms. The 3 slowest of the run's first second were 107, 178 and 182 ms.
-- **Expiry spikes:** every request slower than 3 × median fell at a TTL boundary: offsets 10.2–10.3 s (118, 112, 118 ms), 20.4–20.5 s (115, 132, 124 ms), 30.6–30.7 s (111, 160, 128 ms) and 40.7–40.8 s (139, 116, 105 ms). That is 3 slow requests per boundary, one per replica. The per-second maximum was 68–101 ms away from the boundaries and 118–160 ms at them.
-- **Background load from the TTL:** 2500 seats × 3 replicas every 10 s = 750 member `get`s per second for this one showtime, whether or not anything changed (R-14).
+- 76,875 samples over all threads. The Hazelcast client's and the executor's threads were parked in `Condition.wait`.
+- **Event-loop thread:** 2,999 samples. **72.8 % waiting in the loop** (leaf `Runner.run`, uvloop native code), **27.2 % running Python**.
+- Where the busy time went (share of the 815 busy samples):
 
-Near cache off, same load (`ttl-nc-false.csv`, median 47.58 ms): every request is one `get_all` of 2500 keys. 57 requests were slower than 3 × median (158–212 ms), spread over the whole run at about 2–2.5 s intervals, not tied to the TTL. This run does not show their cause.
+| inclusive % | where |
+|---|---|
+| 50.3 | the `seat_map` route handler |
+| 35.8 | `SeatMapResponse.of`, building the response model (of which pydantic `BaseModel.__init__` self time: 28.3) |
+| 23.4 | Hazelcast `Map.get` on near-cache hits (of which `murmur_hash3_x86_32` key hashing in `Data.__hash__`: 16.3; `NearCache.__getitem__`: 18.9 inclusive) |
+| 14.2 | `GetSeatMap.execute` (the use case, incl. its `gather`) |
+| 5.0 | `TypeAdapter.dump_json` (JSON encoding) |
+| about 10 | FastAPI, Starlette and uvicorn request and middleware plumbing outside the handler |
+
+- At this load, the profiled replica's event loop was idle 72.8 % of the time. The 33–34 ms p50 is therefore not explained by that replica's CPU. The numbers do not show where the rest of the latency is spent. k6, nginx and the other containers share the same CPUs; this was not measured.
 
 ## What the numbers show
 
-- Seat map, 500 seats, 50 VUs: near cache on gave 352.3 req/s against 249.9 req/s off (+41 %), p95 368.88 ms against 579.31 ms, and p99 493.28 ms against 617.38 ms. The p50 was lower with it off (50.90 ms against 86.73 ms; the earlier near-cache-on run had 68.26 ms). The numbers do not show why.
-- Seat map, 2500 seats, 20 req/s: p50 34.18 ms on against 47.58 ms off, and p95 83.97 ms against 166.79 ms.
-- Reserve throughput and latency do not depend on the near cache: 1320.7 against 1372.2 req/s on the hot hall, and 1876.2 against 1811.8 req/s spread. The p50 is 20–23 ms and the p99 is 91–110 ms in all four runs. The on/off differences (−3.8 % and +3.6 %) are smaller than the 11 % difference between two runs of the same mode (1475.8 against 1320.7 req/s on the hot hall).
-- 0 HTTP errors in all 8 runs. No reservation was rejected in the contention-free scenario (20000/20000 accepted in both modes).
-- The seat map is CPU-bound in the ticket-service process, not network-bound. With 98–99.6 % of lookups served from memory, a 500-seat map still costs 86.73 ms p50 at 352 req/s across 3 single-process replicas. Building per-key futures and the 500-element response in Python dominates. This is an inference from the hit ratio; no profiler was run.
-
-## Invalid earlier run (kept for transparency)
-
-The first run of `bench.sh` was discarded. Its "near cache off" half ran with the near cache **on**: a second `docker compose up` recreated the replicas with the default setting. The near-cache counters showed 6.3 M hits in the "off" run, which exposed the bug. The script now passes the setting to both commands and aborts if any replica reports a different `NEAR_CACHE_ENABLED`. All numbers above come from the corrected run.
+- **Seat map, 500 seats, 50 VUs.** Near cache on: 1177.5–1225.1 req/s, p50 33.36–34.09 ms, p99 103.95–110.43 ms. Near cache off: 246.2–249.5 req/s, p50 40.09–77.10 ms, p99 608.81–633.59 ms. On gives 4.7–4.9 × the throughput and about one sixth of the p99.
+- **Reserve throughput does not depend on the near cache.** Hot hall: 1306.4–1412.5 req/s on and 1376.7–1498.9 off. Spread: 1598.7–1872.8 on and 1820.7–1996.4 off. The off mode was higher in every pair. Run-to-run variation within one mode was up to 9 % (hot: 8.1 % on, 8.9 % off) and up to 17 % (spread, which includes the expiry burst of run 3), so the difference is of the same order. The p50 was 16.96–23.15 ms and the p99 86.86–116.65 ms in all 12 reserve runs.
+- **0 HTTP errors in all 24 runs.** 20000/20000 reservations were accepted in every contention-free run.
+- **Persistence keeps up with these rates.** The worst lag outside the expiry burst was 10,568 events, drained within 2.0 s. The ringbuffer's own size was not sampled, only the lag.

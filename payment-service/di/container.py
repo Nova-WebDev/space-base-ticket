@@ -56,7 +56,7 @@ def build_use_cases(ports: Ports, settings: Settings) -> Container:
 async def build_container(settings: Settings) -> AsyncIterator[Container]:
     client = await create_hazelcast_client(settings)
     redis_client = create_redis_client(settings.redis_url)
-    runner = BackgroundTasks()
+    runner = BackgroundTasks(settings.max_pending_background_tasks)
     try:
         ports = Ports(
             reservations=HazelcastReservationRepository(await client.get_map(settings.reservations_map)),

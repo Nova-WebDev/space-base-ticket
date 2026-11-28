@@ -1,10 +1,10 @@
 from dataclasses import dataclass, replace
 from enum import StrEnum
 
+from payment.core.entities.seat import Seat
+
 PAID = "paid"
 REFUNDED = "refunded"
-
-from payment.core.entities.seat import Seat
 
 
 class ReservationStatus(StrEnum):
@@ -28,6 +28,11 @@ class Payment:
     ref: str
     result: str
     reason: str | None
+    recorded_at: int
+
+    @property
+    def is_paid(self) -> bool:
+        return self.result == PAID
 
 
 @dataclass(frozen=True)
@@ -40,7 +45,7 @@ class Reservation:
     status: ReservationStatus
     expires_at: int
     settled: bool
-    payment: Payment | None
+    payments: tuple[Payment, ...]
     version: int
     created_at: int
     updated_at: int
@@ -58,11 +63,14 @@ class Reservation:
         return replace(self, settled=True)
 
     def with_payment(self, payment: Payment, now_ms: int) -> "Reservation":
-        return replace(self, payment=payment, version=self.version + 1, updated_at=now_ms)
+        return replace(self, payments=self.payments + (payment,), version=self.version + 1, updated_at=now_ms)
+
+    def payment_for(self, ref: str) -> Payment | None:
+        return next((payment for payment in self.payments if payment.ref == ref), None)
 
     @property
-    def refunded(self) -> bool:
-        return self.payment is not None and self.payment.result == REFUNDED
+    def paid_payment(self) -> Payment | None:
+        return next((payment for payment in self.payments if payment.is_paid), None)
 
 
 @dataclass(frozen=True)

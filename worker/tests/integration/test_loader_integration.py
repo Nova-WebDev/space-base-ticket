@@ -36,6 +36,15 @@ async def test_migrations_create_every_table(pg):
     assert {row["table_name"] for row in rows} == EXPECTED_TABLES
 
 
+async def test_payments_are_keyed_by_payment_ref(pg):
+    key = await pg.fetch(
+        "SELECT k.column_name FROM information_schema.table_constraints c JOIN information_schema.key_column_usage k "
+        "ON c.constraint_name = k.constraint_name WHERE c.table_name = 'payments' AND c.constraint_type = 'PRIMARY KEY'"
+    )
+    assert [row["column_name"] for row in key] == ["payment_ref"]
+    assert await pg.fetchval("SELECT version_num FROM alembic_version") == "0002"
+
+
 async def test_sale_opens_automatically_when_its_time_passes(api, hz):
     opens_at = datetime.now(UTC) + timedelta(seconds=2)
     created = await api.post("/api/admin/showtimes", json={"title": "Dune", "hall": "H1", "rows": 10, "cols": 12, "price": 1500000, "sale_opens_at": _iso(opens_at)})

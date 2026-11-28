@@ -48,7 +48,15 @@ All clients are created with `default_int_type="LONG"`, otherwise predicate argu
 
 | Ringbuffer | Item | Config |
 |---|---|---|
-| `persistence-events` | JSON string `PersistenceEvent` | capacity 200000, backup 1, time-to-live 3600 s, overflow policy FAIL |
+| `persistence-events` | JSON string `PersistenceEvent` | capacity 440000, backup 1, time-to-live 600 s, overflow policy FAIL |
+
+Sizing (owner decision R-30, measured in Phase 6):
+
+- The mean serialized `PersistenceEvent` is **422.1 bytes** (13,930 real events: created 417.0, cancelled 428.3, payment_started 429.3, sold 523.3; max 528).
+- One stored item costs **485–495 bytes of member heap** (150,000 items measured with `GC.run` + `GC.heap_info`: +72,560 KiB on the primary member, +70,982 KiB on the backup member).
+- Member heap is 1 GiB (`-Xmx1g`). A member holds at most one copy (primary or backup). The budget is **25 % of the heap = 268,435,456 bytes**.
+- The capacity is sized for the largest event (528 + 73 bytes overhead ≈ 601 bytes): 268,435,456 / 601 ≈ 446,600, rounded down to **440,000**. That is 264 MB (24.6 %) in the worst case, and 218 MB (20.3 %) at the measured average.
+- The **maximum sustained event rate** is 440,000 / 600 s ≈ **733 events/s**. A reservation writes 2–3 events (created, payment_started, then a terminal event), so the sustained sale rate is roughly 250–370 reservations/s. Above it, `add` returns −1, the outbox retries with backoff, and the request path is unaffected (§5.10).
 
 ### 3.4 Value schemas
 
@@ -73,14 +81,14 @@ Seat value:
   "status": "held|paying|sold|expired|cancelled",
   "expires_at": 1764230700000,
   "settled": false,
-  "payment": null,
+  "payments": [],
   "version": 1,
   "created_at": 1764230400000,
   "updated_at": 1764230400000
 }
 ```
 
-`payment` is either `null` or `{"ref": "str", "result": "paid|refunded", "reason": "str|null"}`.
+`payments` is a list, in arrival order, of `{"ref": "str", "result": "paid|refunded", "reason": "str|null", "recorded_at": epoch_ms}`. Every incoming `payment_ref` appears exactly once: at most one entry is `paid`, and every other ref is `refunded` with a reason (owner decision R-17). The list grows only by CAS.
 
 `seats` are always stored sorted ascending by `(row, col)`.
 
@@ -101,6 +109,7 @@ Seat value:
 - eviction LRU, max size ≥ total seats of all open showtimes (configurable)
 - client-side `time_to_live = NEAR_CACHE_TTL_SECONDS` (default 10). This is a near-cache setting in the client, not a member-side map TTL. It bounds how long a stale entry can survive if an invalidation event is lost, for example while a member fails; the client has no repairing mechanism (`docs/hazelcast-client-notes.md` §6).
 - env `NEAR_CACHE_ENABLED` (default true) switches it off for the benchmark comparison
+- **single-flight:** with the near cache on, concurrent seat-map reads of the same showtime on one replica share one in-flight read (owner decision R-13). A request that joins an in-flight read gets a view started at most one read duration before it arrived. That is still a view (§5.2), never a decision.
 - **never call `get_all` on a near-cached map**: it does not populate the near cache, and it raises `ValueError` as soon as any requested key is already near-cached (client bug, `docs/hazelcast-client-notes.md` §7, C2). With the near cache on, the seat map is built from per-key `get` calls run with `asyncio.gather`. With it off, the seat map uses one `get_all` to the members.
 
 ## 4. Reservation state machine
@@ -109,6 +118,7 @@ Seat value:
 stateDiagram-v2
   [*] --> held: reserve
   held --> paying: payment start (only once)
+  held --> sold: payment complete, now < expires_at
   held --> cancelled: cancel
   held --> expired: now >= expires_at
   paying --> sold: payment complete, now < expires_at
@@ -126,16 +136,25 @@ Every transition is a single `replace_if_same(reservation_id, old_entry, new_ent
 | held | paying | payment-service | `now < expires_at` | none | `expires_at += PAYMENT_EXTENSION_SECONDS`, persist, SSE `reservation.payment_started` |
 | held | cancelled | ticket-service | owner | release each seat | persist, SSE `seats.released(cancelled)` |
 | held, paying | expired | ticket-service reaper or payment-service | `now >= expires_at` | release each seat | persist, SSE `seats.released(expired)`, SSE `reservation.expired` |
-| paying | sold | payment-service | `now < expires_at` | each seat becomes `"S"` | persist, SSE `seats.sold`, SSE `reservation.paid` |
-| paying | expired + `payment.result = refunded` | payment-service (late complete) | `now >= expires_at` | release each seat | persist, SSE `seats.released(expired)`, SSE `reservation.payment_failed` |
+| held, paying | sold | payment-service | `now < expires_at` | each seat becomes `"S"` | persist, SSE `seats.sold`, SSE `reservation.paid` |
+| held, paying | expired + a `refunded` payment | payment-service (late complete) | `now >= expires_at` | release each seat | persist, SSE `seats.released(expired)`, SSE `reservation.payment_failed` |
+| sold, expired, cancelled | same status + a `refunded` payment | payment-service (a new `payment_ref` for an ended reservation) | the ref is not yet recorded | none | persist, SSE `reservation.payment_failed` |
 
 "Release a seat" means `replace_if_same(seat_key, reservation_id, "A")`. "Sell a seat" means `replace_if_same(seat_key, reservation_id, "S")`. Both are idempotent: a second attempt fails harmlessly because the value is no longer the reservation id.
 
 After all seat effects of a terminal transition succeed, a final CAS sets `settled = true`.
 
+**A CAS that reports `False` is re-checked (owner decision R-29).** During a member failover, Hazelcast can re-invoke an operation on the member side, so a CAS that was already applied can report `False` to the actor that applied it.
+
+- **Reservation CAS:** on `False`, the actor re-reads the entry. If the stored bytes equal the entry this actor wrote, it treats the CAS as won and runs the seat effects and events.
+- **Seat acquire (§5.3):** on `False`, the actor issues `replace_if_same(seat_key, reservation_id, reservation_id)`, a no-op CAS evaluated on the owning member. If that returns `True`, the seat is held by this reservation and the reserve continues.
+- **Release and sell** results are not re-checked. A re-check of a sell would need a CAS expecting `"S"`, which I2 forbids. A release or sell that reports `False` after it was applied only drops that seat from the actor's `seats.*` event.
+
+**Known consequence (accepted):** two actors can compute byte-identical entries (the same transition in the same millisecond, for example two reapers, or two starts or completes with the same `payment_ref`). Both then believe they won. Seat CAS keeps the seat effects exactly-once, but the persistence event and the user `reservation.*` event can be emitted twice. Persistence duplicates are harmless (version-guarded upsert). SSE clients drop duplicates by `meta.version`. No locking is added.
+
 ### 4.1 Why payment start cannot extend twice
 
-The extension happens only in the `held → paying` transition. A second start call reads `paying`, does no CAS, and returns the current `expires_at`. Five concurrent start calls produce exactly one CAS winner and one extension, and all five responses contain the same `expires_at`.
+The extension happens only in the `held → paying` transition. A second start call reads `paying`, does no CAS, and returns the current `expires_at`. Five concurrent start calls produce exactly one extension, and all five responses contain the same `expires_at`. Starts that land in the same millisecond compute byte-identical entries and may each publish `reservation.payment_started` (§4, known consequence).
 
 ## 5. Algorithms
 
@@ -170,11 +189,11 @@ Input: `showtime_id`, `user_id` (header), `seats` (list of `{row, col}`).
 3. Sort seats ascending by `(row, col)`.
 4. Generate `reservation_id`. Compute `expires_at = now + HOLD_SECONDS`.
 5. `reservations.put(id, held_entry)`. This is written **before** any seat, so a crash after this point leaves an entry the reaper will clean up. Orphaned seats are impossible.
-6. For each seat in sorted order: `replace_if_same(seat_key, "A", reservation_id)`.
+6. For each seat in sorted order: `replace_if_same(seat_key, "A", reservation_id)`. If it returns `False`, check ownership with `replace_if_same(seat_key, reservation_id, reservation_id)`; if that is `True`, the seat is held by this reservation (an acquire applied twice during a failover), so continue.
    - Sorted order means two overlapping requests collide on the same first contested seat. One wins; neither gets stuck holding half of the other's seats.
 7. If any seat fails:
-   1. Release every seat already acquired (`replace_if_same(seat_key, reservation_id, "A")`).
-   2. `remove_if_same(reservations[id], held_entry)`
+   1. Release every seat attempted, including the one whose acquire returned `False` or raised (`replace_if_same(seat_key, reservation_id, "A")`, a no-op if another reservation holds it). Each release is tried independently.
+   2. `remove_if_same(reservations[id], held_entry)`, but only if every release returned without error. Otherwise the `held` entry stays, and the reaper expires it and releases what is left.
    3. Return 409 `SEATS_UNAVAILABLE` with `details.seat = {row, col}` (the first seat that failed).
    4. Publish nothing and persist nothing.
 8. On success, return **202** with `status: "pending"`, then schedule a background task:
@@ -216,15 +235,15 @@ SSE is published only by the actor whose seat CAS succeeded, so three reapers ne
 
 ### 5.8 Payment complete (payment-service, fake gateway)
 
-The request means "the gateway says the money was taken". Input: `payment_ref`.
+The request means "the gateway says the money was taken". Input: `payment_ref`. Every `payment_ref` is recorded exactly once (owner decisions R-17 and R-18). `/start` is only the one-time extension and is not required.
 
 1. Read the reservation. Missing or not the owner gives 404.
-2. `held` gives 409 `PAYMENT_NOT_STARTED`.
-3. `sold` with the same `payment_ref` returns 200 with the stored result (idempotent). A different ref gives 409 `ALREADY_PAID`.
-4. `expired` with `payment.result = refunded` returns the stored 409 `PAYMENT_TOO_LATE` body (idempotent). Plain `expired` or `cancelled` without a payment: record a refund with a CAS that adds `payment = {ref, refunded, "reservation was not active when payment arrived"}`, then 409 `PAYMENT_TOO_LATE`.
-5. `paying` with `now < expires_at`: CAS to `sold` with `payment = {ref, paid, null}`. Then sell each seat, set `settled`, and in the background persist, `seats.sold` and `reservation.paid`. Return 200.
-6. `paying` with `now >= expires_at`: CAS to `expired` with `payment = {ref, refunded, "hold expired before payment completed"}`, release the seats, set `settled`, then in the background persist, `seats.released(expired)` and `reservation.payment_failed`. Return 409 `PAYMENT_TOO_LATE` with a refund block.
-7. A lost CAS in step 5 or 6 means re-read and re-evaluate from step 2. Whichever transition won is authoritative.
+2. If `payment_ref` is already in `payments`, replay the stored outcome: `paid` gives 200; `refunded` gives the same 409 as the first time (`ALREADY_PAID` or `PAYMENT_TOO_LATE` with its refund block). Idempotent; nothing is written.
+3. `held` or `paying` with `now < expires_at`: CAS to `sold`, appending `{ref, paid, null}`. Then sell each seat, set `settled`, and in the background persist, `seats.sold` and `reservation.paid`. Return 200.
+4. `held` or `paying` with `now >= expires_at`: CAS to `expired`, appending `{ref, refunded, "hold expired before payment completed"}`. Release the seats, set `settled`, then in the background persist, `seats.released(expired)` and `reservation.payment_failed`. Return 409 `PAYMENT_TOO_LATE` with a refund block.
+5. `expired` or `cancelled` (a new ref): CAS that appends `{ref, refunded, "reservation was not active when payment arrived"}`, keeping `settled`. In the background, persist and `reservation.payment_failed`. Return 409 `PAYMENT_TOO_LATE`. A second ref after a refund therefore gets its own refund record and its own event.
+6. `sold` with a new ref: CAS that appends `{ref, refunded, "reservation was already paid with another payment"}`. In the background, persist and `reservation.payment_failed`. Return 409 `ALREADY_PAID` with `details.payment_ref` and `details.refund`.
+7. A lost CAS in steps 3–6 (after the §4 re-check) means re-read and re-evaluate from step 2. Whichever transition won is authoritative.
 
 ### 5.9 Persistence consumer (worker)
 
@@ -234,10 +253,16 @@ The request means "the gateway says the money was taken". Input: `payment_ref`.
 4. Apply the batch in **one** Postgres transaction:
    - upsert `reservations` only where `incoming.version > stored.version`, which makes out-of-order delivery and duplicates safe
    - `sold` events insert into `sold_seats`
-   - payment results upsert into `payments`
+   - every entry of the snapshot's `payments` is inserted into `payments` keyed by `payment_ref`. An existing row with the same `(reservation_id, result, reason)` is a duplicate and is ignored. A different row (the same ref on another reservation, or another result) is recorded in `invariant_violations` as `payment_conflict`.
    - update `consumer_offsets.last_sequence`
 5. If the transaction fails, retry the same batch with the backoff schedule. Do not advance.
 6. A unique violation on `sold_seats` means a double sale. Log it at CRITICAL level, record it in table `invariant_violations` and continue. This must never happen. The table is the alarm.
+
+### 5.10 Background task cap (ticket-service, payment-service)
+
+Each process holds at most `MAX_PENDING_BACKGROUND_TASKS` pending background tasks (persistence adds and SSE publishes). When the cap is reached, a new task is **dropped**: it is not started, an ERROR line is logged, and a `dropped` counter increments (`GET /stats/tasks`, internal). The request is never blocked or failed. Tasks already pending keep retrying.
+
+Consequence: while the cap is hit (for example, a full ringbuffer for longer than the retry window), new transitions are not persisted by their actor, and their SSE events are not sent. The space is unaffected. A later transition of the same reservation persists a full snapshot (version-guarded), so Postgres catches up for reservations that change again. A reservation whose last transition was dropped stays at its previous state in Postgres. That is a durability gap, recorded in `docs/risks.md`.
 
 ## 6. No-double-booking invariants
 
@@ -288,7 +313,7 @@ reservations(id uuid pk, showtime_id uuid fk, user_id text, seats jsonb, amount 
 sold_seats(showtime_id uuid, row smallint, col smallint, reservation_id uuid, sold_at timestamptz,
            primary key (showtime_id, row, col))
 
-payments(reservation_id uuid pk, payment_ref text, result text check in (paid, refunded),
+payments(payment_ref text pk, reservation_id uuid (indexed), result text check in (paid, refunded),
          reason text null, amount bigint, created_at timestamptz)
 
 consumer_offsets(name text pk, last_sequence bigint)
@@ -318,7 +343,7 @@ Validation: rows and cols from 1 to 50, `price > 0`, `sale_opens_at` timezone-aw
 |---|---|---|---|
 | GET | `/showtimes/{id}/seats` | 200 `{showtime_id, title, hall, rows, cols, price, seats: [{row, col, state}]}` | 404, 409 `SALE_NOT_OPEN` |
 | POST | `/showtimes/{id}/reservations` body `{seats: [{row, col}]}` | 202 `{reservation_id, status: "pending", seats, amount, expires_at}` | 400 `INVALID_SEATS`, 401, 404, 409 `SALE_NOT_OPEN`, 409 `SEATS_UNAVAILABLE` |
-| GET | `/reservations/{id}` | 200 `{reservation_id, showtime_id, seats, amount, status, expires_at, payment}` | 401, 404 |
+| GET | `/reservations/{id}` | 200 `{reservation_id, showtime_id, seats, amount, status, expires_at, payments}` | 401, 404 |
 | DELETE | `/reservations/{id}` | 200 `{status: "cancelled"}` | 401, 404, 409 `RESERVATION_NOT_CANCELLABLE` |
 
 ### Payments (payment-service): `/api/payments`
@@ -326,7 +351,7 @@ Validation: rows and cols from 1 to 50, `price > 0`, `sale_opens_at` timezone-aw
 | Method | Path | Success | Errors |
 |---|---|---|---|
 | POST | `/reservations/{id}/start` | 200 `{reservation_id, status: "paying", amount, expires_at}` | 401, 404, 409 `RESERVATION_EXPIRED`, `RESERVATION_NOT_ACTIVE`, `ALREADY_PAID` |
-| POST | `/reservations/{id}/complete` body `{payment_ref}` | 200 `{reservation_id, status: "paid", payment_ref}` | 401, 404, 409 `PAYMENT_NOT_STARTED`, `ALREADY_PAID`, `PAYMENT_TOO_LATE` with `details.refund = {amount, reason}` |
+| POST | `/reservations/{id}/complete` body `{payment_ref}` | 200 `{reservation_id, status: "paid", payment_ref}` | 401, 404, 409 `ALREADY_PAID` (with `details.refund` when a new ref was refunded), `PAYMENT_TOO_LATE` with `details.refund = {amount, reason}` |
 
 `docs/api.md` must contain a full JSON example for every success and error case above.
 
@@ -344,7 +369,7 @@ nginx is published on host port **8080**.
 2. `GET /seats` and render the map.
 3. Apply `seats.*` events to the map as they arrive.
 4. `POST /reservations` returns 202 pending. Wait for `reservation.confirmed`, or poll `GET /reservations/{id}`.
-5. `POST /start` returns the new deadline. Show a countdown.
+5. Optionally `POST /start`, which extends the deadline once. Show a countdown.
 6. Gateway returns, then `POST /complete`. This returns either 200 paid or 409 too late with a refund block.
 7. On SSE reconnect, re-fetch the seat map and the reservation.
 
@@ -357,7 +382,8 @@ nginx is published on host port **8080**.
 | ticket-service replica crashes mid-reserve | The reservation entry exists, so the reaper expires it and releases any acquired seats. |
 | Crash between state CAS and seat effects | Repair sweep (§5.6 step 2). |
 | Worker down | Holds and payments keep working. Postgres lags. The ringbuffer keeps items for 1 h. |
-| Redis down | SSE stops. Selling is unaffected. The background publish logs and drops. |
+| Redis down | SSE stops. Selling and paying are unaffected. The background publish logs and drops. Tested (e2e `test_07_redis_outage`). |
+| Ringbuffer full | `add` returns −1 and the outbox retries with backoff. Requests are unaffected. Pending background tasks are capped (§5.10). Tested (integration `test_full_ringbuffer`). |
 | Payment complete arrives exactly at the deadline | Single CAS winner. Either sold, or expired with a refund. Never both. |
 | Double click on reserve | The second request gets 409 `SEATS_UNAVAILABLE` (the seats are already held by the first). |
 
@@ -376,6 +402,7 @@ nginx is published on host port **8080**.
 | `REAPER_INTERVAL_MS` | `1000` | ticket-service |
 | `SETTLE_GRACE_MS` | `5000` | ticket-service |
 | `RESERVATION_RETENTION_SECONDS` | `3600` | ticket-service |
+| `MAX_PENDING_BACKGROUND_TASKS` | `10000` | ticket, payment |
 | `LOADER_INTERVAL_MS` | `1000` | worker |
 | `PERSIST_BATCH_MAX` | `500` | worker |
 | `REDIS_URL` | `redis://redis:6379/0` | ticket, payment |
@@ -422,6 +449,8 @@ nginx is published on host port **8080**.
 9. **SSE:** every event type is received with the correct audience. A second user does not receive the first user's `reservation.*` events.
 10. **Worker restart:** stop the worker, do sales, start the worker. Postgres catches up from the stored offset.
 11. **Member loss:** `scripts/chaos-kill-member.sh` kills one Hazelcast member during test 2. All invariants still hold.
+12. **Redis outage:** with Redis killed, reserve, start and complete keep working with no errors, SSE events are dropped, and SSE recovers after Redis returns.
+13. **Payments by ref:** complete without start sells; a second ref after a refund gets its own refund row and its own `reservation.payment_failed`; a new ref on a sold reservation is `ALREADY_PAID` and refunded.
 
 ## 15. Benchmark (`loadtest/`, k6 in Docker)
 

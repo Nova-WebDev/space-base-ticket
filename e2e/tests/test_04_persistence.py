@@ -1,9 +1,12 @@
+import uuid
 import asyncio
 
 from support import docker
 from support.api import open_showtime, reserve, user, wait_until
 from support.payments import complete, start
 from support.postgres import drained
+
+RUN = uuid.uuid4().hex[:8]
 
 
 async def test_10_worker_restart_catches_up_from_the_stored_offset(http, hz, pg):
@@ -20,7 +23,7 @@ async def test_10_worker_restart_catches_up_from_the_stored_offset(http, hz, pg)
             assert created.status_code == 202
             rid = created.json()["reservation_id"]
             assert (await start(http, rid, owner)).status_code == 200
-            assert (await complete(http, rid, owner, f"pay-{col}")).status_code == 200
+            assert (await complete(http, rid, owner, f"pay-{col}-{RUN}")).status_code == 200
             sold.append(rid)
         await asyncio.sleep(1)
         assert await pg.fetchval("SELECT count(*) FROM reservations WHERE id = ANY($1::uuid[])", sold) == 0

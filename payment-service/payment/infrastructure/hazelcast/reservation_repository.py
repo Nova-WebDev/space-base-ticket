@@ -18,3 +18,9 @@ class HazelcastReservationRepository(ReservationRepository):
         if await self._reservations.replace_if_same(new.id, current.token, value):
             return StoredReservation(new, value)
         return None
+
+    async def find_written(self, written: Reservation) -> StoredReservation | None:
+        value = await self._reservations.get(written.id)
+        if value is not None and value.to_string() == encode_reservation(written).to_string():
+            return StoredReservation(written, value)
+        return None

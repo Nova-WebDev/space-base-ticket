@@ -6,7 +6,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.logger import logger
-from persistence.core.entities.events import ApplyReport, PersistenceEvent, ReservationSnapshot, UnreadableItem
+from persistence.core.entities.events import ApplyReport, PaymentSnapshot, PersistenceEvent, ReservationSnapshot, UnreadableItem
 from persistence.core.interfaces.persistence_store import PersistenceStore
 from showtime.infrastructure.data.tables import consumer_offsets, invariant_violations, payments, reservations, sold_seats
 
@@ -39,8 +39,8 @@ class PostgresPersistenceStore(PersistenceStore):
                         await self._upsert_reservation(connection, event.reservation)
                         if event.reservation.is_sold:
                             double_sales.extend(await self._sold_seats(connection, event))
-                        if event.reservation.payment is not None:
-                            violations += await self._payment(connection, event)
+                        for payment in event.reservation.payments:
+                            violations += await self._payment(connection, event, payment)
                 except IntegrityError as error:
                     logger.error(f"[consumer] event {event.event_id} (sequence {event.sequence}) cannot be applied: {error.orig!r}")
                     await self._violation(connection, "unapplicable_event", {"sequence": event.sequence, "event_id": event.event_id, "reservation_id": event.reservation.id, "error": str(error.orig)[:2000]})
@@ -90,17 +90,18 @@ class PostgresPersistenceStore(PersistenceStore):
                 found.append(double_sale)
         return found
 
-    async def _payment(self, connection: AsyncConnection, event: PersistenceEvent) -> int:
+    async def _payment(self, connection: AsyncConnection, event: PersistenceEvent, payment: PaymentSnapshot) -> int:
         snapshot = event.reservation
-        payment = snapshot.payment
         statement = pg_insert(payments).values(
-            reservation_id=snapshot.id, payment_ref=payment.ref, result=payment.result, reason=payment.reason, amount=snapshot.amount, created_at=_moment(snapshot.updated_at),
+            payment_ref=payment.ref, reservation_id=snapshot.id, result=payment.result, reason=payment.reason, amount=snapshot.amount, created_at=_moment(payment.recorded_at),
         )
-        if (await connection.execute(statement.on_conflict_do_nothing().returning(payments.c.reservation_id))).first() is not None:
+        if (await connection.execute(statement.on_conflict_do_nothing().returning(payments.c.payment_ref))).first() is not None:
             return 0
-        existing = (await connection.execute(select(payments.c.payment_ref, payments.c.result).where(payments.c.reservation_id == snapshot.id))).first()
-        if existing is not None and (existing.payment_ref, existing.result) != (payment.ref, payment.result):
-            await self._violation(connection, "payment_conflict", {"reservation_id": snapshot.id, "stored": [existing.payment_ref, existing.result], "incoming": [payment.ref, payment.result], "sequence": event.sequence})
+        existing = (await connection.execute(select(payments.c.reservation_id, payments.c.result, payments.c.reason).where(payments.c.payment_ref == payment.ref))).first()
+        stored = (str(existing.reservation_id), existing.result, existing.reason)
+        incoming = (snapshot.id, payment.result, payment.reason)
+        if stored != incoming:
+            await self._violation(connection, "payment_conflict", {"payment_ref": payment.ref, "stored": list(stored), "incoming": list(incoming), "sequence": event.sequence})
             return 1
         return 0
 

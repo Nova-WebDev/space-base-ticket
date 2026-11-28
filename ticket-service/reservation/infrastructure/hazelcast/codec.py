@@ -17,7 +17,7 @@ def reservation_to_dict(reservation: Reservation) -> dict:
         "status": reservation.status.value,
         "expires_at": reservation.expires_at,
         "settled": reservation.settled,
-        "payment": None if reservation.payment is None else {"ref": reservation.payment.ref, "result": reservation.payment.result, "reason": reservation.payment.reason},
+        "payments": [{"ref": payment.ref, "result": payment.result, "reason": payment.reason, "recorded_at": payment.recorded_at} for payment in reservation.payments],
         "version": reservation.version,
         "created_at": reservation.created_at,
         "updated_at": reservation.updated_at,
@@ -29,7 +29,6 @@ def encode_reservation(reservation: Reservation) -> HazelcastJsonValue:
 
 
 def decode_reservation(raw: dict) -> Reservation:
-    payment = raw.get("payment")
     return Reservation(
         id=raw["id"],
         showtime_id=raw["showtime_id"],
@@ -39,7 +38,7 @@ def decode_reservation(raw: dict) -> Reservation:
         status=ReservationStatus(raw["status"]),
         expires_at=raw["expires_at"],
         settled=raw["settled"],
-        payment=None if payment is None else Payment(payment["ref"], payment["result"], payment.get("reason")),
+        payments=tuple(Payment(payment["ref"], payment["result"], payment.get("reason"), payment["recorded_at"]) for payment in raw.get("payments", [])),
         version=raw["version"],
         created_at=raw["created_at"],
         updated_at=raw["updated_at"],

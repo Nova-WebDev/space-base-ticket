@@ -1,5 +1,6 @@
 import csv
 import json
+import re
 import statistics
 import sys
 from pathlib import Path
@@ -10,20 +11,49 @@ SCENARIOS = {
     "reserve_spread": ("http_req_duration{name:reserve}", "http_reqs{name:reserve}", "http_req_failed{name:reserve}", ["reserve_202", "reserve_not_202"]),
     "ttl": ("http_req_duration{name:seatmap}", None, "http_req_failed{name:seatmap}", []),
 }
-STAT_KEYS = ("hits", "misses", "expirations", "invalidations")
+STAT_KEYS = ("hits", "misses")
 
 
-def near_cache_delta(results: Path, scenario: str, label: str) -> dict:
-    def load(suffix):
-        path = results / f"{scenario}-{label}.stats-{suffix}.jsonl"
-        return {entry["instance"]: entry["maps"].get("seats", {}) for entry in (json.loads(line) for line in path.read_text().splitlines() if line.strip())} if path.exists() else {}
+def labels(results: Path) -> list[str]:
+    found = {match.group(1) for path in results.glob("*.json") if (match := re.match(r"[a-z_]+-(nc-(?:true|false)-r\d+)\.json$", path.name))}
+    return sorted(found, key=lambda label: (label.split("-")[1] != "true", int(label.rsplit("r", 1)[1])))
 
-    before, after = load("before"), load("after")
-    return {key: sum(after[i].get(key, 0) - before.get(i, {}).get(key, 0) for i in after) for key in STAT_KEYS}
+
+def load_stats(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    return {entry["instance"]: entry for entry in (json.loads(line) for line in path.read_text().splitlines() if line.strip())}
+
+
+def deltas(results: Path, name: str) -> tuple[dict, dict]:
+    before, after = load_stats(results / f"{name}.stats-before.jsonl"), load_stats(results / f"{name}.stats-after.jsonl")
+    near = {key: sum(after[i]["maps"].get("seats", {}).get(key, 0) - before.get(i, {}).get("maps", {}).get("seats", {}).get(key, 0) for i in after) for key in STAT_KEYS}
+    tasks = {"dropped": sum(after[i]["tasks"]["dropped"] - before.get(i, {}).get("tasks", {}).get("dropped", 0) for i in after), "pending_after": sum(after[i]["tasks"]["pending"] for i in after)}
+    return near, tasks
+
+
+def lag(results: Path, name: str) -> dict:
+    path = results / f"{name}.lag.csv"
+    if not path.exists():
+        return {}
+    rows = list(csv.DictReader(path.open()))
+    if not rows:
+        return {}
+    load = [int(row["lag"]) for row in rows if row["phase"] == "load"]
+    drain = [row for row in rows if row["phase"] == "drain"]
+    drained_at = next((float(row["t_s"]) for row in drain if int(row["lag"]) <= 0), None)
+    drain_start = float(drain[0]["t_s"]) if drain else None
+    return {
+        "max": max(int(row["lag"]) for row in rows),
+        "mean_load": statistics.mean(load) if load else 0,
+        "drain_s": None if drained_at is None or drain_start is None else drained_at - drain_start,
+        "events": int(rows[-1]["tail"]) - int(rows[0]["tail"]),
+    }
 
 
 def row(results: Path, scenario: str, label: str) -> str | None:
-    path = results / f"{scenario}-{label}.json"
+    name = f"{scenario}-{label}"
+    path = results / f"{name}.json"
     if not path.exists():
         return None
     summary = json.loads(path.read_text())
@@ -33,12 +63,14 @@ def row(results: Path, scenario: str, label: str) -> str | None:
     count = metrics[count_key]["values"]["count"] if count_key else duration["count"]
     window = summary["window_seconds"]
     failed = metrics.get(failed_key, {}).get("values", {}).get("rate", 0.0)
-    extra = ", ".join(f"{name}={int(metrics[name]['values']['count'])}" for name in counters if name in metrics)
-    nc = near_cache_delta(results, scenario, label)
-    nc_text = " ".join(f"{key}={value}" for key, value in nc.items())
+    extra = ", ".join(f"{counter.removeprefix('reserve_')}={int(metrics[counter]['values']['count'])}" for counter in counters if counter in metrics)
+    near, tasks = deltas(results, name)
+    lags = lag(results, name)
+    drain = "n/a" if not lags or lags["drain_s"] is None else f"{lags['drain_s']:.1f}"
+    lag_text = f"{lags['events']} / {lags['max']} / {lags['mean_load']:.0f} / {drain}" if lags else ""
     return (
         f"| {scenario} | {label} | {int(count)} | {window:.1f} | {count / window:.1f} | {duration['med']:.2f} | {duration['p(95)']:.2f} | {duration['p(99)']:.2f} | "
-        f"{duration['max']:.2f} | {failed * 100:.2f}% | {extra} | {nc_text} |"
+        f"{duration['max']:.2f} | {failed * 100:.2f}% | {extra} | {near['hits']} / {near['misses']} | {tasks['dropped']} | {lag_text} |"
     )
 
 
@@ -49,40 +81,35 @@ def ttl_timeline(results: Path, label: str) -> list[str]:
     samples = []
     with path.open() as handle:
         for record in csv.DictReader(handle):
-            if record["metric_name"] == "http_req_duration" and "phase=setup" not in record.get("extra_tags", "") and record.get("name") == "seatmap":
+            if record["metric_name"] == "http_req_duration" and record.get("name") == "seatmap":
                 samples.append((float(record["timestamp"]) / 1000, float(record["metric_value"])))
     if not samples:
         return [f"ttl {label}: no samples"]
     samples.sort()
     start = samples[0][0]
-    durations = [value for _, value in samples]
-    median = statistics.median(durations)
+    median = statistics.median(value for _, value in samples)
     spikes = [(t - start, value) for t, value in samples if value > 3 * median]
-    buckets: dict[int, list[float]] = {}
-    for t, value in samples:
-        buckets.setdefault(int(t - start), []).append(value)
-    lines = [
+    return [
         f"**ttl {label}:** {len(samples)} requests, median {median:.2f} ms",
         f"- first 6 requests (cold for each replica), ms: {', '.join(f'{v:.1f}' for _, v in samples[:6])}",
         f"- requests slower than 3 × median: {len(spikes)}; at offset s → ms: {', '.join(f'{t:.1f}→{v:.0f}' for t, v in spikes[:40])}",
-        f"- per-second max, ms: {', '.join(f'{second}:{max(values):.0f}' for second, values in sorted(buckets.items()))}",
     ]
-    return lines
 
 
 def main() -> None:
     results = Path(sys.argv[1])
-    labels = ["nc-true", "nc-false"]
+    found = labels(results)
     print(f"# Benchmark run {results.name}\n")
-    print("| scenario | near cache | requests | window s | req/s | p50 ms | p95 ms | p99 ms | max ms | http errors | status counts | seats near-cache delta (sum of 3 replicas) |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
+    print("Lag columns: persistence events written during the scenario / max consumer lag (events) / mean lag while load ran / seconds to drain after k6 ended.\n")
+    print("| scenario | run | requests | window s | req/s | p50 ms | p95 ms | p99 ms | max ms | http errors | status counts | seats near-cache hits / misses | tasks dropped | events / max lag / mean lag / drain s |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for scenario in SCENARIOS:
-        for label in labels:
+        for label in found:
             line = row(results, scenario, label)
             if line:
                 print(line)
     print()
-    for label in labels:
+    for label in found:
         for line in ttl_timeline(results, label):
             print(line)
         print()

@@ -14,6 +14,9 @@ class ReservationRepository(ABC):
     async def replace(self, current: StoredReservation, new: Reservation) -> StoredReservation | None: ...
 
     @abstractmethod
+    async def find_written(self, written: Reservation) -> StoredReservation | None: ...
+
+    @abstractmethod
     async def remove(self, current: StoredReservation) -> bool: ...
 
     @abstractmethod

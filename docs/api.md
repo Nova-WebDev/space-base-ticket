@@ -25,7 +25,7 @@ x-service: ticket-service
 {"code":"SPACE_UNAVAILABLE","message":"the space is temporarily unavailable; retry","details":{}}
 ```
 
-In the same burst, 39 requests for distinct free seats got `409 SEATS_UNAVAILABLE` with `reason: "taken"`. During a member failover the member side can apply a seat CAS twice and report `False` (R-29). The seat is released by the rollback (verified: all 900 seats were `"A"` after the holds expired), but that client sees a false conflict. Clients should treat a 409 during an incident as retryable.
+In the same Phase 5 burst, 39 requests for distinct free seats got a false `409 SEATS_UNAVAILABLE` with `reason: "taken"`, because a member applied a seat CAS twice during the failover (R-29). Since Phase 6, a `False` acquire is re-checked with a member-side ownership CAS, and the reserve continues when the seat is in fact held by this reservation (design §5.3). The burst was not re-run after the change.
 
 ---
 
@@ -190,20 +190,25 @@ curl -s -X POST localhost:8080/api/tickets/showtimes/01a21c6f-6ef6-72ea-aea4-a7b
 Read directly from the members (no near cache). Only the owner can read it; anyone else gets 404, so existence does not leak. If the hold is past its deadline, this call performs the expiry itself (decision D-016).
 
 ```
-curl -s localhost:8080/api/tickets/reservations/01a21c6f-791a-75a1-9afd-06f665c767cc -H 'X-User-Id: alice'
+curl -s localhost:8080/api/tickets/reservations/01a220ac-689a-7184-b0c4-5906ab57fc47 -H 'X-User-Id: alice'
 ```
 
-**200 OK**
+**200 OK**, held:
 ```json
-{"reservation_id":"01a21c6f-791a-75a1-9afd-06f665c767cc","showtime_id":"01a21c6f-6ef6-72ea-aea4-a7b32fa3a8e3","seats":[{"row":1,"col":1},{"row":1,"col":2}],"amount":1800000,"status":"held","expires_at":"2026-11-27T10:01:37.274Z","payment":null}
+{"reservation_id":"01a220ac-689a-7184-b0c4-5906ab57fc47","showtime_id":"01a220ac-67af-7196-865c-a03e23064e08","seats":[{"row":1,"col":1},{"row":1,"col":2}],"amount":1800000,"status":"held","expires_at":"2026-11-28T05:41:59.610Z","payments":[]}
 ```
 
-**200 OK**, after the deadline:
+**200 OK**, sold, after a second payment with another ref was refunded (design §5.8 step 6):
 ```json
-{"reservation_id":"01a21c6f-b15a-769d-ad4c-9ca35fef210a","showtime_id":"01a21c6f-b01e-72b9-9d3b-8d6c417468e6","seats":[{"row":1,"col":1}],"amount":1000,"status":"expired","expires_at":"2026-11-27T09:56:54.674Z","payment":null}
+{"reservation_id":"01a220ac-689a-7184-b0c4-5906ab57fc47","showtime_id":"01a220ac-67af-7196-865c-a03e23064e08","seats":[{"row":1,"col":1},{"row":1,"col":2}],"amount":1800000,"status":"sold","expires_at":"2026-11-28T05:41:59.610Z","payments":[{"ref":"gw-7f3a-054139","result":"paid","reason":null,"recorded_at":"2026-11-28T05:41:39.632Z"},{"ref":"gw-9b21-054139","result":"refunded","reason":"reservation was already paid with another payment","recorded_at":"2026-11-28T05:41:39.651Z"}]}
 ```
 
-`status` is one of `held`, `paying`, `sold`, `expired`, `cancelled`. `payment` is `null` or `{"ref", "result": "paid"|"refunded", "reason"}`.
+**200 OK**, expired after a payment arrived too late, then a second ref arrived:
+```json
+{"reservation_id":"01a220ac-68dc-7028-996d-488b9ced0fcc","showtime_id":"01a220ac-67af-7196-865c-a03e23064e08","seats":[{"row":2,"col":1}],"amount":900000,"status":"expired","expires_at":"2026-11-28T05:42:09.676Z","payments":[{"ref":"gw-late-054139","result":"refunded","reason":"hold expired before payment completed","recorded_at":"2026-11-28T05:42:09.714Z"},{"ref":"gw-late-2-054139","result":"refunded","reason":"reservation was not active when payment arrived","recorded_at":"2026-11-28T05:42:09.726Z"}]}
+```
+
+`status` is one of `held`, `paying`, `sold`, `expired`, `cancelled`. `payments` lists every `payment_ref` received, in arrival order: `{"ref", "result": "paid"|"refunded", "reason", "recorded_at"}`. At most one entry is `paid` (decisions D-036 to D-038).
 
 **404 RESERVATION_NOT_FOUND** (missing, or not yours):
 ```json
@@ -267,7 +272,7 @@ curl -s -X POST localhost:8080/api/payments/reservations/01a21c78-b2b9-7749-9488
 
 **409 ALREADY_PAID**
 ```json
-{"code":"ALREADY_PAID","message":"reservation is already paid","details":{"reservation_id":"01a21c78-b2b9-7749-9488-99b1411d91b7"}}
+{"code":"ALREADY_PAID","message":"reservation is already paid","details":{"reservation_id":"01a220ac-689a-7184-b0c4-5906ab57fc47"}}
 ```
 
 **404 RESERVATION_NOT_FOUND** (missing, or not yours):
@@ -277,38 +282,36 @@ curl -s -X POST localhost:8080/api/payments/reservations/01a21c78-b2b9-7749-9488
 
 ### POST `/api/payments/reservations/{id}/complete`
 
-Body `{"payment_ref": "<gateway reference>"}`: a non-empty string of at most 200 characters.
+Body `{"payment_ref": "<gateway reference>"}`: a non-empty string of at most 200 characters. `/start` is **not** required: `complete` on a `held` reservation sells it directly (design §5.8). Every `payment_ref` is recorded exactly once, and a repeated ref replays its stored answer. The examples were captured on the full stack started with `HOLD_SECONDS=20 PAYMENT_EXTENSION_SECONDS=10`.
 
 ```
-curl -s -X POST localhost:8080/api/payments/reservations/01a21c78-b2b9-7749-9488-99b1411d91b7/complete \
-  -H 'content-type: application/json' -H 'X-User-Id: alice' -d '{"payment_ref":"gw-7f3a"}'
+curl -s -X POST localhost:8080/api/payments/reservations/01a220ac-689a-7184-b0c4-5906ab57fc47/complete \
+  -H 'content-type: application/json' -H 'X-User-Id: alice' -d '{"payment_ref":"gw-7f3a-054139"}'
 ```
 
-**200 OK**. Repeating the call with the same `payment_ref` returns the same body (idempotent):
+**200 OK**, on a `held` reservation without `/start`. Repeating the call with the same `payment_ref` returns the same body:
 ```json
-{"reservation_id":"01a21c78-b2b9-7749-9488-99b1411d91b7","status":"paid","payment_ref":"gw-7f3a"}
+{"reservation_id":"01a220ac-689a-7184-b0c4-5906ab57fc47","status":"paid","payment_ref":"gw-7f3a-054139"}
 ```
 
-**409 PAYMENT_TOO_LATE.** The money must be refunded, and `details.refund` says how much and why. Repeating the call returns the stored body.
-
-The hold expired while paying:
+**409 ALREADY_PAID** with a refund block. The reservation is sold, and this is a **new** ref: it is recorded as refunded (D-036), and `reservation.payment_failed` is sent:
 ```json
-{"code":"PAYMENT_TOO_LATE","message":"payment arrived after the reservation ended; it will be refunded","details":{"reservation_id":"01a21c79-0dd2-74ee-9315-808d706a6656","payment_ref":"gw-late","refund":{"amount":900000,"reason":"hold expired before payment completed"}}}
+{"code":"ALREADY_PAID","message":"reservation is already paid","details":{"reservation_id":"01a220ac-689a-7184-b0c4-5906ab57fc47","payment_ref":"gw-9b21-054139","refund":{"amount":1800000,"reason":"reservation was already paid with another payment"}}}
 ```
 
-The reservation had already been expired by a reaper, or was cancelled:
+**409 PAYMENT_TOO_LATE.** The money must be refunded, and `details.refund` says how much and why. Repeating the call with the same ref returns the stored body.
+
+The hold (here `paying`; a due `held` gives the same answer) expired before the payment arrived, and this call expired it:
 ```json
-{"code":"PAYMENT_TOO_LATE","message":"payment arrived after the reservation ended; it will be refunded","details":{"reservation_id":"01a21c78-b2dd-7395-a0df-ac3148e382e4","payment_ref":"gw-c1","refund":{"amount":900000,"reason":"reservation was not active when payment arrived"}}}
+{"code":"PAYMENT_TOO_LATE","message":"payment arrived after the reservation ended; it will be refunded","details":{"reservation_id":"01a220ac-68dc-7028-996d-488b9ced0fcc","payment_ref":"gw-late-054139","refund":{"amount":900000,"reason":"hold expired before payment completed"}}}
+```
+```json
+{"code":"PAYMENT_TOO_LATE","message":"payment arrived after the reservation ended; it will be refunded","details":{"reservation_id":"01a220ac-de51-729d-8524-cb8f5d37518b","payment_ref":"gw-held-late-054139","refund":{"amount":900000,"reason":"hold expired before payment completed"}}}
 ```
 
-**409 PAYMENT_NOT_STARTED** (`/start` was never called; decision D-020):
+The reservation had already ended (expired by a reaper or by an earlier payment, or cancelled), and this is a new ref. It gets its own refund record and its own event:
 ```json
-{"code":"PAYMENT_NOT_STARTED","message":"payment was not started for this reservation","details":{"reservation_id":"01a21c78-b2b9-7749-9488-99b1411d91b7","status":"held"}}
-```
-
-**409 ALREADY_PAID** (sold with a different `payment_ref`):
-```json
-{"code":"ALREADY_PAID","message":"reservation is already paid","details":{"reservation_id":"01a21c78-b2b9-7749-9488-99b1411d91b7"}}
+{"code":"PAYMENT_TOO_LATE","message":"payment arrived after the reservation ended; it will be refunded","details":{"reservation_id":"01a220ac-68dc-7028-996d-488b9ced0fcc","payment_ref":"gw-late-2-054139","refund":{"amount":900000,"reason":"reservation was not active when payment arrived"}}}
 ```
 
 **400 INVALID_PAYMENT_REQUEST** (decision D-011):

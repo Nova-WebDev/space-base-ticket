@@ -37,6 +37,10 @@ def create_app(container_factory: Callable[[Settings], AbstractAsyncContextManag
         client = request.app.state.container.extras["client"]
         return {"instance": settings.instance_name, "near_cache_enabled": settings.near_cache_enabled, "maps": near_cache_statistics(client)}
 
+    @application.get("/stats/tasks")
+    async def task_stats(request: Request) -> dict:
+        return {"instance": settings.instance_name, **request.app.state.container.extras["runner"].statistics()}
+
     install_exception_handlers(application)
     application.include_router(tickets_router)
     return application

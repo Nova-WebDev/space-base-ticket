@@ -7,7 +7,8 @@ from persistence.core.entities.events import ReadBatch
 from persistence.core.use_cases.consume_persistence_events import ConsumePersistenceEvents
 from tests.unit.consumer_fakes import FakeSleeper, FakeSource, FakeStore, item
 
-PAID = {"ref": "p1", "result": "paid", "reason": None}
+PAID = {"ref": "p1", "result": "paid", "reason": None, "recorded_at": 1_764_230_500_000}
+REFUND_P2 = {"ref": "p2", "result": "refunded", "reason": "reservation was already paid with another payment", "recorded_at": 1_764_230_600_000}
 
 
 def consumer(source, store, sleeper=None, batch_max=500) -> ConsumePersistenceEvents:
@@ -28,11 +29,11 @@ async def test_out_of_order_events_keep_the_highest_version():
 
 async def test_duplicate_events_are_idempotent():
     store = FakeStore()
-    sold = item(version=3, status="sold", payment=PAID)
+    sold = item(version=3, status="sold", payments=(PAID,))
     await _drain(consumer(FakeSource([sold, sold, sold]), store))
     assert store.reservations["r1"]["version"] == 3
     assert store.sold == {("s1", 1, 1): "r1"}
-    assert store.payments == {"r1": ("p1", "paid")}
+    assert store.payments == {"p1": ("r1", "paid", None)}
     assert store.violations == []
 
 
@@ -105,9 +106,25 @@ async def test_malformed_items_are_recorded_and_skipped():
 
 async def test_conflicting_payment_results_are_a_violation():
     store = FakeStore()
-    refunded = {"ref": "p1", "result": "refunded", "reason": "late"}
-    await _drain(consumer(FakeSource([item(version=3, status="sold", payment=PAID), item(version=4, status="expired", payment=refunded)]), store))
+    refunded = {"ref": "p1", "result": "refunded", "reason": "late", "recorded_at": 1_764_230_600_000}
+    await _drain(consumer(FakeSource([item(version=3, status="sold", payments=(PAID,)), item(version=4, status="expired", payments=(refunded,))]), store))
     assert [kind for kind, _ in store.violations] == ["payment_conflict"]
+
+
+async def test_every_payment_ref_of_a_reservation_is_recorded_once():
+    store = FakeStore()
+    sold = item(version=3, status="sold", payments=(PAID,))
+    refunded_second = item(version=4, status="sold", payments=(PAID, REFUND_P2))
+    await _drain(consumer(FakeSource([sold, refunded_second, refunded_second]), store))
+    assert store.payments == {"p1": ("r1", "paid", None), "p2": ("r1", "refunded", REFUND_P2["reason"])}
+    assert store.violations == []
+
+
+async def test_the_same_payment_ref_on_two_reservations_is_a_violation():
+    store = FakeStore()
+    await _drain(consumer(FakeSource([item("r1", 3, "sold", payments=(PAID,)), item("r2", 3, "sold", seats=((2, 2),), payments=(PAID,))]), store))
+    assert [kind for kind, _ in store.violations] == ["payment_conflict"]
+    assert store.payments["p1"][0] == "r1"
 
 
 async def test_apply_reports_double_sales_to_the_caller():

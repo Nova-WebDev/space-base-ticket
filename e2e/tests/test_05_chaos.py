@@ -3,7 +3,7 @@ import json
 import random
 import time
 
-from support.api import open_showtime, reserve, user, wait_until
+from support.api import create_showtime, open_showtime, reserve, user, wait_until
 from support.docker import run_script
 from support.postgres import drained
 from support.settings import HOLD_SECONDS, NEAR_CACHE_TTL_SECONDS
@@ -99,3 +99,25 @@ async def test_11_member_loss_during_overlapping_reservations_keeps_every_invari
             return await _cluster_size(hz) == 3
 
         assert await wait_until(three_members, timeout=90, interval=0.5)
+    lags = await _new_showtime_visibility_after_rejoin(http, NEAR_CACHE_TTL_SECONDS + 5)
+    print(f"[R-02 rejoin] slowest replica to serve a new showtime, per probe (s): {[round(lag, 2) for lag in lags]}")
+    assert lags and max(lags) <= NEAR_CACHE_TTL_SECONDS, lags
+
+
+async def _new_showtime_visibility_after_rejoin(http, window_s: float) -> list[float]:
+    lags = []
+    started = time.monotonic()
+    while time.monotonic() - started < window_s:
+        showtime_id = await create_showtime(http, rows=2, cols=2)
+        first_ok, seen = None, {}
+        probe_started = time.monotonic()
+        while len(seen) < REPLICAS and time.monotonic() - probe_started < NEAR_CACHE_TTL_SECONDS + 5:
+            response = await http.get(f"/api/tickets/showtimes/{showtime_id}/seats")
+            if response.status_code == 200:
+                first_ok = first_ok or time.monotonic()
+                seen.setdefault(response.headers["x-instance"], time.monotonic())
+            await asyncio.sleep(0.05)
+        lags.append(max(seen.values()) - first_ok if len(seen) == REPLICAS else float("inf"))
+        await asyncio.sleep(1)
+    return lags
+

@@ -46,8 +46,8 @@ sold_seats = Table(
 payments = Table(
     "payments",
     metadata,
-    Column("reservation_id", UUID(as_uuid=False), primary_key=True),
-    Column("payment_ref", Text, nullable=False),
+    Column("payment_ref", Text, primary_key=True),
+    Column("reservation_id", UUID(as_uuid=False), nullable=False),
     Column("result", Text, nullable=False),
     Column("reason", Text, nullable=True),
     Column("amount", BigInteger, nullable=False),
