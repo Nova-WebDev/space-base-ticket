@@ -42,3 +42,16 @@ Each service resolves the caller in **one FastAPI dependency in `di/`** (`curren
 - **in-service verification (alternative):** the dependency verifies the token itself with the public key, as `sse-gateway/auth/jwt_decoder.py` does, and returns `sub` and the permissions.
 
 `core/` does not change. Use cases already receive a plain `user_id: str` and compare it with the reservation owner. They never see headers or tokens.
+
+## Payment completion in production: the gateway callback (owner decision, Phase 7)
+
+`POST /api/payments/reservations/{id}/complete` means "the gateway says the money was taken". Today any client can call it with any `payment_ref`, because the gateway is simulated. **In production it must not be callable by clients.** It is the payment gateway's server-to-server callback:
+
+1. **Only the gateway calls it.** nginx does not expose `/complete` to the public. The gateway reaches it through a separate internal or allow-listed route.
+2. **Every callback is signed.** The gateway signs the request body (`reservation_id`, `payment_ref`, amount, timestamp) with its key, for example HMAC-SHA256 with a shared secret or the gateway's asymmetric signature scheme. The edge or the payment-service dependency verifies the signature and the timestamp window before the use case runs, and rejects anything unsigned or stale with 401. No database lookup is needed, so the hot-path rule is kept.
+3. **The identity comes from the reservation, not from `X-User-Id`.** The callback is not a user request. The service trusts the signed `reservation_id`; the owner is the one stored in the reservation entry.
+4. **`payment_ref` is issued by the gateway** and is unique per charge (D-037: uniqueness is enforced in Postgres as an alarm).
+
+**This is what bounds the `payments` list (R-35).** Every incoming `payment_ref` is recorded exactly once (design §5.8), so the list grows by one entry per callback. With signed gateway callbacks, a new entry appears only when the gateway actually took money, so the list length is the number of real charges for that reservation. No client can grow it, and no rate limit on `/complete` is needed (owner decision: rate limiting is not implemented).
+
+Until this is in place, the open `/complete` route is a known gap: R-35 in `docs/risks.md`, together with R-06.

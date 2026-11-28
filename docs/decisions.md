@@ -1,6 +1,6 @@
 # Decisions
 
-Autonomous decisions taken while the owner was away. Each one keeps the no-double-booking invariants (design §6) and the hot-path rules (CLAUDE.md rules 2 to 4) intact. Entries marked **NEEDS-REVIEW** await the owner.
+Autonomous decisions taken while the owner was away. Each one keeps the no-double-booking invariants (design §6) and the hot-path rules (CLAUDE.md rules 2 to 4) intact. Entries marked **NEEDS-REVIEW** await the owner. **APPROVED** marks a decision the owner explicitly approved, and **SUPERSEDED** marks one an owner decision replaced. The status summary is at the end of this file.
 
 Owner-approved decisions (C1, C2, SSE identity, JWT audience `cinema`, port 8080, `/sse` → `/events`) are recorded in `docs/design.md` and `docs/hazelcast-client-notes.md`, not here.
 
@@ -232,7 +232,7 @@ The owner approved six changes: R-30, R-18, R-17, R-29, R-13 and the Redis outag
 - **Choice:** append `{ref, refunded, "reservation was already paid with another payment"}` with a CAS, publish `reservation.payment_failed`, and return `409 ALREADY_PAID` with `details.payment_ref` and `details.refund`. A retry with that ref replays the same body.
 - **Why:** it keeps the error code clients already know and satisfies "every ref recorded exactly once".
 
-## D-037 `payment_ref` is unique per reservation in the space and globally only in Postgres — NEEDS-REVIEW
+## D-037 `payment_ref` is unique per reservation in the space and globally only in Postgres — APPROVED (owner, Phase 7)
 
 - **Context:** "payments are keyed by payment_ref (unique)". Enforcing global uniqueness in the space would need a new `payments` map with `put_if_absent`, which changes the data contract and adds a round trip to every payment.
 - **Choice:** the space enforces exactly-once per reservation (the ref list grows only by CAS, and a known ref is replayed). Postgres `payments` has `payment_ref` as its primary key. The same ref arriving for a second reservation is recorded as an `invariant_violations` row of kind `payment_conflict`, and the first row is kept.
@@ -249,7 +249,7 @@ The owner approved six changes: R-30, R-18, R-17, R-29, R-13 and the Redis outag
 - **Choice:** CAS `held → expired` with the refund appended. Events are `seats.released(expired)` and `reservation.payment_failed`, as for `paying → expired` with a refund. `reservation.expired` is not sent.
 - **Why:** it is one transition with one meaning: the money came too late.
 
-## D-040 The background-task cap drops new tasks and is shared by persistence and SSE — NEEDS-REVIEW
+## D-040 The background-task cap drops new tasks and is shared by persistence and SSE — SUPERSEDED by D-047 (owner, Phase 7). The drop-new-work behaviour is kept
 
 - **Options:** (a) drop the new task; (b) drop the oldest task; (c) reject the request with 503 (backpressure); (d) separate caps for persistence and SSE.
 - **Choice:** (a), with one cap per process, `MAX_PENDING_BACKGROUND_TASKS` (default 10000). Every drop is logged at ERROR and counted (`GET /stats/tasks`, internal, port 8000, not routed by nginx).
@@ -267,7 +267,7 @@ The owner approved six changes: R-30, R-18, R-17, R-29, R-13 and the Redis outag
 - **Choice:** in `HazelcastSeatRepository.read_view`, near-cache mode only, concurrent reads for the same showtime await one shared task (`asyncio.shield`, so a cancelled waiter does not cancel it). The near-cache-off path (`get_all`) is unchanged.
 - **Effect:** under concurrency it also coalesces reads that would have been hits, which reduces CPU per request. That goes beyond "refreshes only". It was not intended as an optimization, but the benchmark numbers include it. A joiner can receive a view started up to one read duration before its own arrival (still a view, rule 2).
 
-## D-043 Ownership re-check only for acquire; reservation CAS re-check by exact bytes — NEEDS-REVIEW
+## D-043 Ownership re-check only for acquire; reservation CAS re-check by exact bytes — APPROVED (owner decision R-29, Phase 6: ownership re-check, exact-bytes re-check, no locking). The sub-choice not to re-check release and sell remains NEEDS-REVIEW
 
 - **Choice:**
   - Seat acquire returning `False` → `SeatRepository.owns` = `replace_if_same(key, rid, rid)`.
@@ -294,4 +294,34 @@ The owner approved six changes: R-30, R-18, R-17, R-29, R-13 and the Redis outag
 
 - **Context:** in one full e2e run, right after test 11 restarted hz2, one replica answered `404 SHOWTIME_NOT_FOUND` for two newly created showtimes that the other replicas served. It recurred across two tests. The most likely mechanism: a missing showtime is near-cached as `None` while `wait_open` polls, and that replica did not receive the invalidation when the loader wrote the entry. Missing keys are near-cached (`docs/hazelcast-client-notes.md` §6).
 - **Choice:** after hz2 rejoins, test 11 creates a new showtime every second for `NEAR_CACHE_TTL_SECONDS + 5` and records, for each one, how long the slowest replica took to serve it. It asserts the worst value is at most `NEAR_CACHE_TTL_SECONDS` (the R-02 bound).
-- **Result:** not reproduced. Every probe since has been ≤ 0.12 s: 162 probes in 5 full e2e runs (57, including the 3 final runs), 3 chaos-plus-probe runs (60) and 1 kill/rejoin run (45). Recorded as R-33.
+- **Result:** not reproduced in 162 probes during Phase 6. Reproduced in 2 of the 3 final Phase 7 e2e runs: the first probe after the rejoin measured 7.99 s and 7.95 s, within the 10 s bound, and every later probe 0.11–0.12 s. Recorded as R-33.
+
+---
+
+## Phase 7 (owner decisions on the Phase 6 report)
+
+## D-047 Separate caps for persistence and SSE background tasks — APPROVED (owner, Phase 7)
+
+- **Choice:**
+  - `TaskRunner.spawn` takes a `TaskKind` (`persistence` or `sse`) in both services.
+  - `BackgroundTasks` keeps a separate cap, pending count and dropped count per kind, configured by `MAX_PENDING_PERSISTENCE_TASKS` and `MAX_PENDING_SSE_TASKS` (default 10000 each; design §5.10 and §12). `GET /stats/tasks` reports both kinds.
+  - The `reservation.confirmed` publish runs inside the persistence task that precedes it, so it shares the persistence budget. It is sent only after the event is durable, as before.
+- **Classification:** every spawn site passes its kind explicitly. Unit test `test_every_side_effect_is_spawned_with_its_task_kind` checks all 7 side effects of a reserve, a cancel and an expiry.
+- **Integration test** `test_full_ringbuffer_never_blocks_reserve_and_never_stops_sse`. With a full ringbuffer and a persistence cap of 50:
+  - persistence pending stays exactly at 50, and 150 then 170 persistence tasks are dropped;
+  - a real Redis subscriber receives 200 of 200 and then 20 of 20 `seats.held` events;
+  - `sse.dropped` is 0.
+
+## D-048 No rate limit on `/complete`; the gateway callback bounds the payments list — APPROVED (owner, Phase 7)
+
+- **Choice:** not implemented. `docs/auth.md` documents that in production `/complete` is the payment gateway's signed server-to-server callback, not a client route. Each new `payments` entry then corresponds to a real charge.
+
+## Decision status summary (after Phase 7)
+
+| Status | Decisions |
+|---|---|
+| APPROVED | D-037, D-043 (except its release and sell sub-choice), D-047, D-048 |
+| SUPERSEDED | D-020 (by owner decision R-18), D-040 (by D-047) |
+| NEEDS-REVIEW | D-001 to D-019, D-021 to D-036, D-038, D-039, D-041, D-042, D-044, D-045, D-046 |
+
+The owner's Phase 6 and Phase 7 decisions themselves (R-30 sizing, R-18, R-17, R-29, R-13 single-flight, the Redis outage test, the benchmark method, the split caps, no rate limiting, Postgres-only uniqueness) are recorded in `docs/design.md`. The entries above that remain NEEDS-REVIEW are my interpretations made while implementing them.

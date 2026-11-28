@@ -11,6 +11,7 @@ from reservation.infrastructure.hazelcast.codec import decode_reservation, encod
 from reservation.infrastructure.hazelcast.persistence_outbox import RingbufferPersistenceOutbox, backoff_delay
 from reservation.infrastructure.hazelcast.seat_repository import HazelcastSeatRepository
 from reservation.infrastructure.redis.event_publisher import RedisEventPublisher, envelope
+from reservation.core.interfaces.task_runner import TaskKind
 from reservation.infrastructure.system.background_tasks import BackgroundTasks
 
 
@@ -128,8 +129,8 @@ async def test_background_tasks_keep_references_log_failures_and_drain():
     async def boom():
         raise RuntimeError("boom")
 
-    tasks.spawn(ok(), "ok")
-    tasks.spawn(boom(), "boom")
+    tasks.spawn(ok(), "ok", TaskKind.PERSISTENCE)
+    tasks.spawn(boom(), "boom", TaskKind.PERSISTENCE)
     assert tasks.pending() == 2
     await tasks.drain(1.0)
     assert finished == ["ok"]
@@ -147,7 +148,7 @@ async def test_drain_cancels_work_that_outlives_the_timeout():
             cancelled.set()
             raise
 
-    tasks.spawn(forever(), "forever")
+    tasks.spawn(forever(), "forever", TaskKind.PERSISTENCE)
     await tasks.drain(0.05)
     assert cancelled.is_set()
     assert tasks.pending() == 0
@@ -161,13 +162,13 @@ async def test_spawn_after_drain_is_refused():
     async def late():
         ran.append(1)
 
-    tasks.spawn(late(), "late")
+    tasks.spawn(late(), "late", TaskKind.PERSISTENCE)
     await asyncio.sleep(0)
     assert ran == [] and tasks.pending() == 0
 
 
 async def test_background_tasks_drop_new_work_at_the_cap_without_blocking():
-    tasks = BackgroundTasks(max_pending=3)
+    tasks = BackgroundTasks(max_persistence=3, max_sse=10)
     gate = asyncio.Event()
     ran = []
 
@@ -176,14 +177,51 @@ async def test_background_tasks_drop_new_work_at_the_cap_without_blocking():
         ran.append(index)
 
     for index in range(10):
-        tasks.spawn(stuck(index), f"stuck {index}")
-    assert tasks.statistics() == {"pending": 3, "dropped": 7, "max_pending": 3}
+        tasks.spawn(stuck(index), f"stuck {index}", TaskKind.PERSISTENCE)
+    assert tasks.statistics()["persistence"] == {"pending": 3, "dropped": 7, "max_pending": 3}
     gate.set()
     await tasks.drain(1.0)
     assert sorted(ran) == [0, 1, 2]
-    tasks = BackgroundTasks(max_pending=3)
-    tasks.spawn(stuck(99), "after drain")
-    assert tasks.statistics()["pending"] == 1
+
+
+async def test_a_full_persistence_budget_never_stops_sse():
+    tasks = BackgroundTasks(max_persistence=2, max_sse=5)
+    gate = asyncio.Event()
+    published = []
+
+    async def stuck():
+        await gate.wait()
+
+    async def publish(index):
+        published.append(index)
+
+    for index in range(6):
+        tasks.spawn(stuck(), f"persist {index}", TaskKind.PERSISTENCE)
+    for index in range(20):
+        tasks.spawn(publish(index), f"sse {index}", TaskKind.SSE)
+        await asyncio.sleep(0)
+    stats = tasks.statistics()
+    assert stats["persistence"]["pending"] == 2 and stats["persistence"]["dropped"] == 4
+    assert stats["sse"]["dropped"] == 0 and published == list(range(20))
+    gate.set()
+    await tasks.drain(1.0)
+    assert tasks.statistics()["persistence"]["pending"] == 0 and tasks.statistics()["sse"]["pending"] == 0
+
+
+async def test_sse_has_its_own_cap():
+    tasks = BackgroundTasks(max_persistence=5, max_sse=1)
+    gate = asyncio.Event()
+
+    async def stuck():
+        await gate.wait()
+
+    tasks.spawn(stuck(), "sse a", TaskKind.SSE)
+    tasks.spawn(stuck(), "sse b", TaskKind.SSE)
+    tasks.spawn(stuck(), "persist a", TaskKind.PERSISTENCE)
+    stats = tasks.statistics()
+    assert stats["sse"] == {"pending": 1, "dropped": 1, "max_pending": 1}
+    assert stats["persistence"] == {"pending": 1, "dropped": 0, "max_pending": 5}
+    gate.set()
     await tasks.drain(1.0)
 
 

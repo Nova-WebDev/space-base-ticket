@@ -1,13 +1,16 @@
 import asyncio
+import json
 import logging
 import time
 import uuid
+
+import redis.asyncio as redis
 
 from di.container import build_container
 from reservation.core.entities.seat import Seat
 from tests.integration.conftest import open_showtime
 
-CAP = 50
+PERSISTENCE_CAP = 50
 ROWS, COLS = 10, 20
 
 
@@ -20,16 +23,32 @@ class Lines(logging.Handler):
         self.messages.append(record.getMessage())
 
 
-async def test_full_ringbuffer_never_blocks_reserve_and_keeps_pending_tasks_at_the_cap(raw, settings):
+async def _held_events(pubsub, showtime_ids: set[str], expected: int, timeout_s: float) -> int:
+    seen = 0
+    deadline = time.monotonic() + timeout_s
+    while seen < expected and time.monotonic() < deadline:
+        message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=0.5)
+        if message is None:
+            continue
+        event = json.loads(message["data"])
+        if event["event"] == "seats.held" and event["data"]["showtime_id"] in showtime_ids:
+            seen += 1
+    return seen
+
+
+async def test_full_ringbuffer_never_blocks_reserve_and_never_stops_sse(raw, settings):
     name = f"persistence-events-tiny-{uuid.uuid4().hex}"
     ringbuffer = await raw.get_ringbuffer(name)
     assert await ringbuffer.capacity() == 100
     await ringbuffer.add_all([f"filler-{i}" for i in range(100)])
     assert await ringbuffer.remaining_capacity() == 0
+    subscriber = redis.from_url(settings.redis_url, decode_responses=True)
+    pubsub = subscriber.pubsub()
+    await pubsub.subscribe(settings.event_channel)
     lines = Lines()
     service_log = logging.getLogger("ticket-service")
     service_log.addHandler(lines)
-    tuned = settings.model_copy(update={"persistence_ringbuffer": name, "max_pending_background_tasks": CAP, "shutdown_drain_seconds": 0.1})
+    tuned = settings.model_copy(update={"persistence_ringbuffer": name, "max_pending_persistence_tasks": PERSISTENCE_CAP, "shutdown_drain_seconds": 0.1})
     try:
         async with build_container(tuned, run_reapers=False) as replica:
             showtime_id = await open_showtime(raw, rows=ROWS, cols=COLS)
@@ -40,21 +59,29 @@ async def test_full_ringbuffer_never_blocks_reserve_and_keeps_pending_tasks_at_t
                     started = time.perf_counter()
                     await replica.reserve_seats.execute(showtime_id, f"user-{row}-{col}", [Seat(row, col)])
                     durations.append(time.perf_counter() - started)
+            first_held = await _held_events(pubsub, {showtime_id}, ROWS * COLS, timeout_s=10)
             first = runner.statistics()
             await asyncio.sleep(3.2)
             later = runner.statistics()
             second_showtime = await open_showtime(raw, rows=1, cols=COLS)
             for col in range(1, COLS + 1):
                 await replica.reserve_seats.execute(second_showtime, f"again-{col}", [Seat(1, col)])
+            second_held = await _held_events(pubsub, {second_showtime}, COLS, timeout_s=10)
             final = runner.statistics()
-            print(f"[full-ringbuffer] reserve max {max(durations) * 1000:.1f} ms, median {sorted(durations)[len(durations) // 2] * 1000:.1f} ms; tasks {first} -> {later} -> {final}")
+            print(f"[full-ringbuffer] reserve max {max(durations) * 1000:.1f} ms, median {sorted(durations)[len(durations) // 2] * 1000:.1f} ms; "
+                  f"seats.held published {first_held}/{ROWS * COLS} then {second_held}/{COLS}; tasks {first} -> {later} -> {final}")
             assert len(durations) == ROWS * COLS
             assert max(durations) < 0.5, max(durations)
-            assert max(first["pending"], later["pending"], final["pending"]) <= CAP
-            assert later["pending"] >= CAP - 2
-            assert first["dropped"] >= ROWS * COLS - CAP
-            assert final["dropped"] - later["dropped"] >= COLS
+            persistence = [stats["persistence"] for stats in (first, later, final)]
+            assert max(stats["pending"] for stats in persistence) <= PERSISTENCE_CAP
+            assert later["persistence"]["pending"] == PERSISTENCE_CAP
+            assert first["persistence"]["dropped"] == ROWS * COLS - PERSISTENCE_CAP
+            assert final["persistence"]["dropped"] - later["persistence"]["dropped"] == COLS
+            assert first_held == ROWS * COLS and second_held == COLS
+            assert final["sse"]["dropped"] == 0
             assert await ringbuffer.size() == 100
-            assert sum("ringbuffer full" in message for message in lines.messages) >= 2 * later["pending"]
+            assert sum("ringbuffer full" in message for message in lines.messages) >= 2 * PERSISTENCE_CAP
     finally:
         service_log.removeHandler(lines)
+        await pubsub.aclose()
+        await subscriber.aclose()

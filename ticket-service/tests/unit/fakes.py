@@ -196,8 +196,10 @@ class FakePublisher(EventPublisher):
 class FakeRunner(TaskRunner):
     def __init__(self):
         self.queued: list[tuple[str, Coroutine]] = []
+        self.kinds: list[tuple[str, object]] = []
 
-    def spawn(self, work: Coroutine, name: str) -> None:
+    def spawn(self, work: Coroutine, name: str, kind=None) -> None:
+        self.kinds.append((name.split()[0], kind))
         self.queued.append((name, work))
 
     async def run_all(self) -> list[Exception]:

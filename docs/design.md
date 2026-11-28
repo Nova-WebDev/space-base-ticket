@@ -258,11 +258,17 @@ The request means "the gateway says the money was taken". Input: `payment_ref`. 
 5. If the transaction fails, retry the same batch with the backoff schedule. Do not advance.
 6. A unique violation on `sold_seats` means a double sale. Log it at CRITICAL level, record it in table `invariant_violations` and continue. This must never happen. The table is the alarm.
 
-### 5.10 Background task cap (ticket-service, payment-service)
+### 5.10 Background task caps (ticket-service, payment-service)
 
-Each process holds at most `MAX_PENDING_BACKGROUND_TASKS` pending background tasks (persistence adds and SSE publishes). When the cap is reached, a new task is **dropped**: it is not started, an ERROR line is logged, and a `dropped` counter increments (`GET /stats/tasks`, internal). The request is never blocked or failed. Tasks already pending keep retrying.
+Each process keeps **two independent budgets** (owner decision, Phase 7):
+- at most `MAX_PENDING_PERSISTENCE_TASKS` pending persistence tasks (ringbuffer adds, including the `reservation.confirmed` publish that follows a successful add);
+- at most `MAX_PENDING_SSE_TASKS` pending SSE publishes.
 
-Consequence: while the cap is hit (for example, a full ringbuffer for longer than the retry window), new transitions are not persisted by their actor, and their SSE events are not sent. The space is unaffected. A later transition of the same reservation persists a full snapshot (version-guarded), so Postgres catches up for reservations that change again. A reservation whose last transition was dropped stays at its previous state in Postgres. That is a durability gap, recorded in `docs/risks.md`.
+When a budget is full, a new task of that kind is **dropped**: it is not started, an ERROR line is logged, and that kind's `dropped` counter increments (`GET /stats/tasks`, internal). The request is never blocked or failed. Tasks already pending keep retrying.
+
+A full ringbuffer therefore fills only the persistence budget. SSE keeps flowing (integration `test_full_ringbuffer`: 200 of 200 and then 20 of 20 `seats.held` were published while 170 persistence tasks were dropped).
+
+Consequence of a full persistence budget: new transitions are not persisted by their actor, and their `reservation.confirmed` is not sent. The space is unaffected. A later transition of the same reservation persists a full snapshot (version-guarded), so Postgres catches up for reservations that change again. A reservation whose last transition was dropped stays at its previous state in Postgres (R-32).
 
 ## 6. No-double-booking invariants
 
@@ -383,7 +389,7 @@ nginx is published on host port **8080**.
 | Crash between state CAS and seat effects | Repair sweep (§5.6 step 2). |
 | Worker down | Holds and payments keep working. Postgres lags. The ringbuffer keeps items for 1 h. |
 | Redis down | SSE stops. Selling and paying are unaffected. The background publish logs and drops. Tested (e2e `test_07_redis_outage`). |
-| Ringbuffer full | `add` returns −1 and the outbox retries with backoff. Requests are unaffected. Pending background tasks are capped (§5.10). Tested (integration `test_full_ringbuffer`). |
+| Ringbuffer full | `add` returns −1 and the outbox retries with backoff. Requests are unaffected. Persistence tasks are capped separately from SSE tasks (§5.10), so SSE keeps flowing. Tested (integration `test_full_ringbuffer`). |
 | Payment complete arrives exactly at the deadline | Single CAS winner. Either sold, or expired with a refund. Never both. |
 | Double click on reserve | The second request gets 409 `SEATS_UNAVAILABLE` (the seats are already held by the first). |
 
@@ -402,7 +408,8 @@ nginx is published on host port **8080**.
 | `REAPER_INTERVAL_MS` | `1000` | ticket-service |
 | `SETTLE_GRACE_MS` | `5000` | ticket-service |
 | `RESERVATION_RETENTION_SECONDS` | `3600` | ticket-service |
-| `MAX_PENDING_BACKGROUND_TASKS` | `10000` | ticket, payment |
+| `MAX_PENDING_PERSISTENCE_TASKS` | `10000` | ticket, payment |
+| `MAX_PENDING_SSE_TASKS` | `10000` | ticket, payment |
 | `LOADER_INTERVAL_MS` | `1000` | worker |
 | `PERSIST_BATCH_MAX` | `500` | worker |
 | `REDIS_URL` | `redis://redis:6379/0` | ticket, payment |

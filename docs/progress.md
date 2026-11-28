@@ -178,3 +178,29 @@ Changed or split tests (behaviour changed by owner decisions, not weakened):
 - e2e payment refs were made unique (D-044) after the new global key exposed reuse.
 
 Commit: see `git log` ("Phase 6: owner decisions").
+
+## Phase 7 — Owner decisions on the Phase 6 report
+
+**Status:** done. Autonomous mode.
+
+Built:
+- **Split background-task caps (D-047).** `TaskKind` on `spawn`, with `MAX_PENDING_PERSISTENCE_TASKS` and `MAX_PENDING_SSE_TASKS` (design §5.10 and §12), and per-kind counters on `GET /stats/tasks`, in both services. The full-ringbuffer integration test now subscribes to Redis and asserts that SSE keeps flowing.
+- **`/complete` as the signed gateway callback**, documented in `docs/auth.md`. No rate limit (D-048).
+- **`payment_ref` uniqueness** stays Postgres-only (D-037 approved).
+- **Member-kill burst re-run** on the production stack (`HOLD_SECONDS=20`), 4 bursts of 900 single-seat reserves with `SIGKILL` of hz2 at request 300:
+  - **0 false 409s in 3,600 requests** (Phase 5: 39 of 900);
+  - the ownership re-check fired 9 times in bursts 1–3;
+  - 0 orphaned seats after expiry;
+  - 503: 8, 28, 54 and 53 per burst.
+- **The same bursts measured R-31 in a mass expiry.** 497 of 847 reservations (59 %) received duplicate `reservation.expired` events (1,451 events, at most 3 each). `seats.released` listed each seat exactly once. R-31 is raised to medium.
+- **Decision statuses:** APPROVED for D-037, D-043 (except its release and sell sub-choice), D-047 and D-048; SUPERSEDED for D-020 and D-040. There is a summary table at the end of `docs/decisions.md`.
+
+Tests (final run on a fresh test stack):
+- `ticket-service-unit` **92 passed** (89 → 92: kind-split cap tests and task-kind classification); `payment-service-unit` **44 passed**; `worker-unit` **66 passed**.
+- `ticket-service-integration` **15 passed**: the full-ringbuffer test now asserts 200 of 200 and 20 of 20 `seats.held` published, 0 SSE drops, and persistence pending exactly at the cap of 50. `payment-service-integration` **4 passed**; `worker-integration` **13 passed**.
+- `e2e` **24 passed** in each of 3 consecutive runs (92.03 s, 90.32 s, 90.65 s).
+- **Chaos test 11:** slowest request 10.13–10.94 s.
+- **Rejoin visibility:** the first probe after the rejoin took 7.99 s and 7.95 s in runs 1 and 3 (R-33 reproduced, within the 10 s bound); every other probe took 0.11–0.12 s.
+- **Redis outage:** 10 of 10 purchases succeeded, the slowest in 15–18 ms.
+
+Commit: see `git log` ("Phase 7: owner decisions").

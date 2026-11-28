@@ -85,7 +85,7 @@ def reapers(container: Container, settings: Settings) -> list[PeriodicTask]:
 async def build_container(settings: Settings, run_reapers: bool = True) -> AsyncIterator[Container]:
     client = await create_hazelcast_client(settings)
     redis_client = create_redis_client(settings.redis_url)
-    runner = BackgroundTasks(settings.max_pending_background_tasks)
+    runner = BackgroundTasks(settings.max_pending_persistence_tasks, settings.max_pending_sse_tasks)
     try:
         ports = Ports(
             showtimes=HazelcastShowtimeRepository(await client.get_map("showtimes")),

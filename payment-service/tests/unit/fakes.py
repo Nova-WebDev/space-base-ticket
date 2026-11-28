@@ -124,7 +124,7 @@ class FakeRunner(TaskRunner):
     def __init__(self):
         self.queued: list[Coroutine] = []
 
-    def spawn(self, work: Coroutine, name: str) -> None:
+    def spawn(self, work: Coroutine, name: str, kind=None) -> None:
         self.queued.append(work)
 
     async def run_all(self) -> None:

@@ -28,7 +28,11 @@ def load_stats(path: Path) -> dict:
 def deltas(results: Path, name: str) -> tuple[dict, dict]:
     before, after = load_stats(results / f"{name}.stats-before.jsonl"), load_stats(results / f"{name}.stats-after.jsonl")
     near = {key: sum(after[i]["maps"].get("seats", {}).get(key, 0) - before.get(i, {}).get("maps", {}).get("seats", {}).get(key, 0) for i in after) for key in STAT_KEYS}
-    tasks = {"dropped": sum(after[i]["tasks"]["dropped"] - before.get(i, {}).get("tasks", {}).get("dropped", 0) for i in after), "pending_after": sum(after[i]["tasks"]["pending"] for i in after)}
+    def dropped(entry: dict) -> int:
+        tasks = entry.get("tasks", {})
+        return tasks["dropped"] if "dropped" in tasks else sum(kind.get("dropped", 0) for kind in tasks.values())
+
+    tasks = {"dropped": sum(dropped(after[i]) - dropped(before.get(i, {})) for i in after)}
     return near, tasks
 
 

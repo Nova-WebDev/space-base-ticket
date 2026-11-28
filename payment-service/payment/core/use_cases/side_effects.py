@@ -5,7 +5,7 @@ from payment.core.interfaces.clock import Clock
 from payment.core.interfaces.event_publisher import EventPublisher
 from payment.core.interfaces.id_generator import IdGenerator
 from payment.core.interfaces.persistence_outbox import PersistenceOutbox
-from payment.core.interfaces.task_runner import TaskRunner
+from payment.core.interfaces.task_runner import TaskKind, TaskRunner
 
 PERSISTENCE_TYPE_BY_STATUS = {
     ReservationStatus.HELD: PersistenceEventType.CREATED,
@@ -59,10 +59,10 @@ class SideEffects:
 
     def _persist(self, reservation: Reservation) -> None:
         event = PersistenceEvent(self._ids.new_id(), PERSISTENCE_TYPE_BY_STATUS[reservation.status], reservation, self._clock.now_ms())
-        self._runner.spawn(self._outbox.add(event), f"persist {event.type} {reservation.id}")
+        self._runner.spawn(self._outbox.add(event), f"persist {event.type} {reservation.id}", TaskKind.PERSISTENCE)
 
     def _send(self, event: SseEvent) -> None:
-        self._runner.spawn(self._publisher.publish(event), f"sse {event.type} {event.event_id}")
+        self._runner.spawn(self._publisher.publish(event), f"sse {event.type} {event.event_id}", TaskKind.SSE)
 
     def _broadcast(self, reservation: Reservation, event_type: SseEventType, data: dict) -> SseEvent:
         return self._event(reservation, event_type, BROADCAST, {"showtime_id": reservation.showtime_id, **data})
