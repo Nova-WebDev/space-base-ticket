@@ -51,29 +51,30 @@ class CompletePayment:
     async def _sell(self, stored: StoredReservation, payment_ref: str, now: int) -> Reservation | None:
         payment = Payment(payment_ref, PAID, None, now)
         sold = stored.reservation.transition(ReservationStatus.SOLD, now, payments=stored.reservation.payments + (payment,))
-        won = await compare_and_set(self._reservations, stored, sold)
+        won = await compare_and_set(self._reservations, stored, sold, self._seat_effects.writer)
         if won is None:
             return None
-        sold_seats = await self._seat_effects.sell(sold)
+        sold_seats = await self._seat_effects.sell(won.reservation)
         await self._seat_effects.settle(won)
-        self._side_effects.paid(sold, payment, sold_seats)
-        return sold
+        self._side_effects.paid(won.reservation, payment, sold_seats)
+        return won.reservation
 
     async def _expire_with_refund(self, stored: StoredReservation, payment_ref: str, now: int) -> None:
         payment = Payment(payment_ref, REFUNDED, EXPIRED_REASON, now)
         late = stored.reservation.transition(ReservationStatus.EXPIRED, now, payments=stored.reservation.payments + (payment,))
-        won = await compare_and_set(self._reservations, stored, late)
+        won = await compare_and_set(self._reservations, stored, late, self._seat_effects.writer)
         if won is None:
             return None
-        released = await self._seat_effects.release(late)
+        released = await self._seat_effects.release(won.reservation)
         await self._seat_effects.settle(won)
-        self._side_effects.payment_failed(late, payment, released)
+        self._side_effects.payment_failed(won.reservation, payment, released)
         raise PaymentTooLate(late.id, payment_ref, late.amount, EXPIRED_REASON)
 
     async def _record_refund(self, stored: StoredReservation, payment_ref: str, reason: str, now: int) -> None:
         payment = Payment(payment_ref, REFUNDED, reason, now)
         refunded = stored.reservation.with_payment(payment, now)
-        if await compare_and_set(self._reservations, stored, refunded) is None:
+        won = await compare_and_set(self._reservations, stored, refunded, self._seat_effects.writer)
+        if won is None:
             return None
-        self._side_effects.payment_failed(refunded, payment, [])
-        self._replay(refunded, payment)
+        self._side_effects.payment_failed(won.reservation, payment, [])
+        self._replay(won.reservation, payment)

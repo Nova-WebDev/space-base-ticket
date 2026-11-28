@@ -54,13 +54,14 @@ def _reservation(**changes) -> Reservation:
 
 
 def test_codec_round_trip_and_contract_shape():
-    reservation = _reservation(payments=(Payment("pay-1", "paid", None, 1_764_230_500_000), Payment("pay-2", "refunded", "late", 1_764_230_600_000)), status=ReservationStatus.SOLD)
+    reservation = _reservation(payments=(Payment("pay-1", "paid", None, 1_764_230_500_000), Payment("pay-2", "refunded", "late", 1_764_230_600_000)), status=ReservationStatus.SOLD, actor="ticket-service:a1", nonce="n-1")
     encoded = encode_reservation(reservation)
     assert isinstance(encoded, HazelcastJsonValue)
     raw = json.loads(encoded.to_string())
     assert raw["seats"] == [[1, 2], [3, 4]]
+    assert (raw["actor"], raw["nonce"]) == ("ticket-service:a1", "n-1")
     assert raw["payments"] == [{"ref": "pay-1", "result": "paid", "reason": None, "recorded_at": 1_764_230_500_000}, {"ref": "pay-2", "result": "refunded", "reason": "late", "recorded_at": 1_764_230_600_000}]
-    assert set(raw) == {"id", "showtime_id", "user_id", "seats", "amount", "status", "expires_at", "settled", "payments", "version", "created_at", "updated_at"}
+    assert set(raw) == {"id", "showtime_id", "user_id", "seats", "amount", "status", "expires_at", "settled", "payments", "version", "created_at", "updated_at", "actor", "nonce"}
     assert decode_reservation(raw) == reservation
 
 

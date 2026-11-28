@@ -17,6 +17,7 @@ from payment.core.use_cases.complete_payment import CompletePayment
 from payment.core.use_cases.side_effects import SideEffects
 from payment.core.use_cases.start_payment import StartPayment
 from payment.core.use_cases.transitions import SeatEffects
+from payment.core.use_cases.cas import Writer
 from payment.infrastructure.hazelcast.persistence_outbox import RingbufferPersistenceOutbox
 from payment.infrastructure.hazelcast.reservation_repository import HazelcastReservationRepository
 from payment.infrastructure.hazelcast.seat_repository import HazelcastSeatRepository
@@ -41,11 +42,13 @@ class Ports:
     runner: TaskRunner
     clock: Clock
     ids: IdGenerator
+    nonces: IdGenerator
+    actor: str
 
 
 def build_use_cases(ports: Ports, settings: Settings) -> Container:
     side_effects = SideEffects(ports.runner, ports.outbox, ports.publisher, ports.ids, ports.clock, ms_to_iso)
-    seat_effects = SeatEffects(ports.reservations, ports.seats)
+    seat_effects = SeatEffects(ports.reservations, ports.seats, Writer(ports.actor, ports.nonces))
     return Container(
         start_payment=StartPayment(ports.reservations, seat_effects, side_effects, ports.clock, settings.payment_extension_seconds),
         complete_payment=CompletePayment(ports.reservations, seat_effects, side_effects, ports.clock),
@@ -66,6 +69,8 @@ async def build_container(settings: Settings) -> AsyncIterator[Container]:
             runner=runner,
             clock=SystemClock(),
             ids=UuidGenerator(),
+            nonces=UuidGenerator(),
+            actor=f"payment-service:{UuidGenerator().new_id()}",
         )
         container = build_use_cases(ports, settings)
         container.extras.update({"client": client, "runner": runner})

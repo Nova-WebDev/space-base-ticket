@@ -31,16 +31,17 @@ class StartPayment:
             if reservation.status is ReservationStatus.PAYING:
                 return reservation
             paying = reservation.transition(ReservationStatus.PAYING, now, expires_at=reservation.expires_at + self._extension_ms)
-            if await compare_and_set(self._reservations, stored, paying) is not None:
-                self._side_effects.payment_started(paying)
-                return paying
+            won = await compare_and_set(self._reservations, stored, paying, self._seat_effects.writer)
+            if won is not None:
+                self._side_effects.payment_started(won.reservation)
+                return won.reservation
             stored = await self._owned.reload(reservation_id)
 
     async def _expire(self, stored: StoredReservation, now: int) -> None:
         expired = stored.reservation.transition(ReservationStatus.EXPIRED, now)
-        won = await compare_and_set(self._reservations, stored, expired)
+        won = await compare_and_set(self._reservations, stored, expired, self._seat_effects.writer)
         if won is None:
             return
-        released = await self._seat_effects.release(expired)
+        released = await self._seat_effects.release(won.reservation)
         await self._seat_effects.settle(won)
-        self._side_effects.expired(expired, released)
+        self._side_effects.expired(won.reservation, released)

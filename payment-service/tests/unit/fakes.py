@@ -39,6 +39,15 @@ class FakeIds(IdGenerator):
         return f"id-{self.counter:04d}"
 
 
+class FakeNonces(IdGenerator):
+    def __init__(self):
+        self.counter = 0
+
+    def new_id(self) -> str:
+        self.counter += 1
+        return f"n-{self.counter:05d}"
+
+
 class FakeReservations(ReservationRepository):
     def __init__(self):
         self.entries: dict[str, StoredReservation] = {}
@@ -146,7 +155,7 @@ class World:
         self.publisher = FakePublisher()
         self.runner = FakeRunner()
         self.container = build_use_cases(
-            Ports(self.reservations, self.seats, self.outbox, self.publisher, self.runner, self.clock, self.ids),
+            Ports(self.reservations, self.seats, self.outbox, self.publisher, self.runner, self.clock, self.ids, FakeNonces(), "actor-p"),
             Settings(payment_extension_seconds=EXTENSION_S),
         )
 

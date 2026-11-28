@@ -232,7 +232,7 @@ async def test_refund_cas_applied_but_reported_lost_is_treated_as_won(world):
     assert world.publisher.types() == ["reservation.payment_failed"]
 
 
-async def test_two_identical_completes_in_the_same_millisecond_both_believe_they_won(world):
+async def test_two_identical_completes_in_the_same_millisecond_have_exactly_one_winner(world):
     await _paying(world)
     a_wrote = asyncio.Event()
     release_a = asyncio.Event()
@@ -252,13 +252,16 @@ async def test_two_identical_completes_in_the_same_millisecond_both_believe_they
     sold_b = await actor_b
     release_a.set()
     sold_a = await actor_a
-    assert sold_a == sold_b and sold_a.status is ReservationStatus.SOLD
+    assert sold_a.status is ReservationStatus.SOLD and sold_b.status is ReservationStatus.SOLD
+    assert sold_a.actor == "actor-p" and sold_a.nonce != ""
     assert world.seat_values() == {"S"}
-    assert world.reservations.current("r-1").settled is True
+    current = world.reservations.current("r-1")
+    assert current.settled is True and current.version == 3
+    assert [(p.ref, p.result) for p in current.payments] == [("pay-1", "paid")]
     await world.runner.run_all()
-    assert len(world.publisher.of_type("reservation.paid")) == 2
+    assert len(world.publisher.of_type("reservation.paid")) == 1
     assert len(world.publisher.of_type("seats.sold")) == 1
-    assert world.outbox.types() == ["reservation.sold", "reservation.sold"]
+    assert world.outbox.types() == ["reservation.sold"]
 
 
 @pytest.mark.parametrize("ref", ["", "   ", "x" * 201])

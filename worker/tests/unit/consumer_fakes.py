@@ -16,7 +16,7 @@ def item(reservation_id: str = "r1", version: int = 1, status: str = "held", sea
         "reservation": {
             "id": reservation_id, "showtime_id": showtime, "user_id": "u", "seats": [list(seat) for seat in seats], "amount": 10 * len(seats),
             "status": status, "expires_at": 1_764_230_700_000, "settled": False, "payments": list(payments), "version": version,
-            "created_at": 1_764_230_400_000, "updated_at": 1_764_230_400_000 + version,
+            "created_at": 1_764_230_400_000, "updated_at": 1_764_230_400_000 + version, "actor": "ticket-service:t1", "nonce": f"n-{version}",
         },
     })
 

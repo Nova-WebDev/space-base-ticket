@@ -267,7 +267,7 @@ The owner approved six changes: R-30, R-18, R-17, R-29, R-13 and the Redis outag
 - **Choice:** in `HazelcastSeatRepository.read_view`, near-cache mode only, concurrent reads for the same showtime await one shared task (`asyncio.shield`, so a cancelled waiter does not cancel it). The near-cache-off path (`get_all`) is unchanged.
 - **Effect:** under concurrency it also coalesces reads that would have been hits, which reduces CPU per request. That goes beyond "refreshes only". It was not intended as an optimization, but the benchmark numbers include it. A joiner can receive a view started up to one read duration before its own arrival (still a view, rule 2).
 
-## D-043 Ownership re-check only for acquire; reservation CAS re-check by exact bytes — APPROVED (owner decision R-29, Phase 6: ownership re-check, exact-bytes re-check, no locking). The sub-choice not to re-check release and sell remains NEEDS-REVIEW
+## D-043 Ownership re-check only for acquire; reservation CAS re-check by exact bytes — APPROVED (owner decision R-29, Phase 6: ownership re-check, exact-bytes re-check, no locking). The sub-choice not to re-check release and sell remains NEEDS-REVIEW. The duplicate-event consequence described below was removed in Phase 8 (D-049)
 
 - **Choice:**
   - Seat acquire returning `False` → `SeatRepository.owns` = `replace_if_same(key, rid, rid)`.
@@ -316,11 +316,29 @@ The owner approved six changes: R-30, R-18, R-17, R-29, R-13 and the Redis outag
 
 - **Choice:** not implemented. `docs/auth.md` documents that in production `/complete` is the payment gateway's signed server-to-server callback, not a client route. Each new `payments` entry then corresponds to a real charge.
 
-## Decision status summary (after Phase 7)
+## Phase 8 (owner decision on R-31)
+
+## D-049 Every reservation write carries `actor` and a fresh `nonce` — APPROVED (owner, Phase 8)
+
+- **Owner decision:** add an actor id (unique per process) and a per-write nonce to the reservation entry, so two actors never write byte-identical entries and exactly one wins every CAS.
+- **Implementation choices (NEEDS-REVIEW):**
+  - The actor is `"<service>:<uuid>"`, generated once per process at container build.
+  - The nonce is a fresh uuid from a **separate** `IdGenerator` for every write: create, transition, settle and a recorded refund.
+  - The stamping is done by a core `Writer` in `compare_and_set`, so the exact-bytes re-check (D-043) compares against the stamped bytes and still recognises this actor's own double-applied write. Callers use the stamped entry the CAS returns for their seat effects, persistence snapshots and responses.
+  - The consumer ignores both fields; Postgres has no columns for them.
+  - Decoding defaults both fields to `""` for entries written before Phase 8.
+- **Tests:** the three tests that asserted duplicates now assert exactly one winner and one event:
+  - `test_two_reapers_expiring_in_the_same_millisecond_produce_exactly_one_winner_and_one_event` (with a second replica that has its own actor);
+  - `test_two_identical_completes_in_the_same_millisecond_have_exactly_one_winner`;
+  - `test_concurrent_starts_in_the_same_millisecond_have_one_winner_and_one_event`.
+  New test: `test_every_write_carries_the_actor_and_a_fresh_nonce`. The codec contract test includes both fields.
+- **Measured:** 0 duplicate `reservation.expired` in two production-stack mass-expiry bursts (R-31).
+
+## Decision status summary (after Phase 8)
 
 | Status | Decisions |
 |---|---|
-| APPROVED | D-037, D-043 (except its release and sell sub-choice), D-047, D-048 |
+| APPROVED | D-037, D-043 (except its release and sell sub-choice), D-047, D-048, D-049 (the owner decision; its implementation choices are NEEDS-REVIEW) |
 | SUPERSEDED | D-020 (by owner decision R-18), D-040 (by D-047) |
 | NEEDS-REVIEW | D-001 to D-019, D-021 to D-036, D-038, D-039, D-041, D-042, D-044, D-045, D-046 |
 

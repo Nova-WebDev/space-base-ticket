@@ -6,7 +6,7 @@ from reservation.core.entities.seat import Seat
 from reservation.core.interfaces.clock import Clock
 from reservation.core.interfaces.reservation_repository import ReservationRepository
 from reservation.core.interfaces.seat_repository import SeatRepository
-from reservation.core.use_cases.cas import compare_and_set
+from reservation.core.use_cases.cas import Writer, compare_and_set
 from reservation.core.use_cases.side_effects import SideEffects
 
 log = logging.getLogger("ticket-service")
@@ -21,15 +21,16 @@ class Outcome:
 
 
 class Transitions:
-    def __init__(self, reservations: ReservationRepository, seats: SeatRepository, side_effects: SideEffects, clock: Clock):
+    def __init__(self, reservations: ReservationRepository, seats: SeatRepository, side_effects: SideEffects, clock: Clock, writer: Writer):
         self._reservations = reservations
+        self._writer = writer
         self._seats = seats
         self._side_effects = side_effects
         self._clock = clock
 
     async def expire(self, current: StoredReservation) -> Outcome:
         expired = current.reservation.transition(ReservationStatus.EXPIRED, self._clock.now_ms())
-        won = await compare_and_set(self._reservations, current, expired)
+        won = await compare_and_set(self._reservations, current, expired, self._writer)
         if won is None:
             return Outcome(await self._reservations.get(current.reservation.id), False)
         released = await self.release_seats(won)
@@ -39,7 +40,7 @@ class Transitions:
 
     async def cancel(self, current: StoredReservation) -> StoredReservation | None:
         cancelled = current.reservation.transition(ReservationStatus.CANCELLED, self._clock.now_ms())
-        won = await compare_and_set(self._reservations, current, cancelled)
+        won = await compare_and_set(self._reservations, current, cancelled, self._writer)
         if won is None:
             return None
         released = await self.release_seats(won)
@@ -60,7 +61,7 @@ class Transitions:
         for _ in range(SETTLE_ATTEMPTS):
             if current is None or current.reservation.settled or current.reservation.status.is_active:
                 return current
-            settled = await compare_and_set(self._reservations, current, current.reservation.settle())
+            settled = await compare_and_set(self._reservations, current, current.reservation.settle(), self._writer)
             if settled is not None:
                 return settled
             current = await self._reservations.get(stored.reservation.id)

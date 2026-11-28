@@ -165,6 +165,8 @@ data: {"event":"reservation.confirmed","scope":"showtime:01a21c70-734a-73e6-96f1
 
 Verified by e2e `test_09_sse_audiences_for_payment_events`: only Alice receives `payment_started`, `paid` and `payment_failed`, both users receive `seats.sold`, and Bob receives no `reservation.*` event.
 
-### Duplicates (Phase 6, R-31)
+### No duplicates from racing actors (Phase 8, R-31)
 
-When two actors write byte-identical entries in the same millisecond, both treat the CAS as won (design §4), and a user event (`reservation.expired`, `reservation.paid` or `reservation.payment_started`) can be published twice. The copies have different `meta.event_id` values but the same `event` and `meta.version`. `seats.*` events are never duplicated by this, because only the actor whose seat CAS succeeded lists a seat. Clients should treat a repeated `(event, meta.version)` for one reservation as a duplicate.
+Up to Phase 7, two actors that wrote byte-identical entries in the same millisecond (for example, three reapers expiring the same batch) could all treat the CAS as won and each publish the same `reservation.*` event. Since Phase 8, every write carries the writer's `actor` and a fresh `nonce` (design §3.4), so exactly one actor wins each transition and exactly one actor publishes its events. Measured in a mass expiry: see `docs/risks.md` R-31.
+
+Delivery is still at most once (Redis pub/sub), and clients still ignore events whose `meta.version` is lower than what they have.

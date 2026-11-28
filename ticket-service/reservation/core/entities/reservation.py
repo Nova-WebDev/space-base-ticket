@@ -42,6 +42,8 @@ class Reservation:
     version: int
     created_at: int
     updated_at: int
+    actor: str = ""
+    nonce: str = ""
 
     @classmethod
     def hold(cls, reservation_id: str, showtime_id: str, user_id: str, seats: list[Seat], price: int, now_ms: int, hold_ms: int) -> "Reservation":

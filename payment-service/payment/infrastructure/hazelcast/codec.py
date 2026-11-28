@@ -20,6 +20,8 @@ def reservation_to_dict(reservation: Reservation) -> dict:
         "version": reservation.version,
         "created_at": reservation.created_at,
         "updated_at": reservation.updated_at,
+        "actor": reservation.actor,
+        "nonce": reservation.nonce,
     }
 
 
@@ -41,5 +43,7 @@ def decode_reservation(raw: dict) -> Reservation:
         version=raw["version"],
         created_at=raw["created_at"],
         updated_at=raw["updated_at"],
+        actor=raw.get("actor", ""),
+        nonce=raw.get("nonce", ""),
     )
 

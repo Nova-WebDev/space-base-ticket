@@ -16,6 +16,7 @@ from reservation.core.interfaces.seat_repository import SeatRepository
 from reservation.core.interfaces.showtime_repository import ShowtimeRepository
 from reservation.core.interfaces.task_runner import TaskRunner
 from reservation.core.use_cases.cancel_reservation import CancelReservation
+from reservation.core.use_cases.cas import Writer
 from reservation.core.use_cases.expire_due_reservations import ExpireDueReservations
 from reservation.core.use_cases.get_reservation import GetReservation
 from reservation.core.use_cases.get_seat_map import GetSeatMap
@@ -57,14 +58,17 @@ class Ports:
     runner: TaskRunner
     clock: Clock
     ids: IdGenerator
+    nonces: IdGenerator
+    actor: str
 
 
 def build_use_cases(ports: Ports, settings: Settings) -> Container:
     side_effects = SideEffects(ports.runner, ports.outbox, ports.publisher, ports.ids, ports.clock, ms_to_iso)
-    transitions = Transitions(ports.reservations, ports.seats, side_effects, ports.clock)
+    writer = Writer(ports.actor, ports.nonces)
+    transitions = Transitions(ports.reservations, ports.seats, side_effects, ports.clock, writer)
     return Container(
         get_seat_map=GetSeatMap(ports.showtimes, ports.seats),
-        reserve_seats=ReserveSeats(ports.showtimes, ports.seats, ports.reservations, side_effects, ports.clock, ports.ids, settings.hold_seconds, settings.max_seats_per_reservation),
+        reserve_seats=ReserveSeats(ports.showtimes, ports.seats, ports.reservations, side_effects, ports.clock, ports.ids, settings.hold_seconds, settings.max_seats_per_reservation, writer),
         get_reservation=GetReservation(ports.reservations, transitions, ports.clock),
         cancel_reservation=CancelReservation(ports.reservations, transitions, ports.clock),
         expire_due_reservations=ExpireDueReservations(ports.reservations, transitions, ports.clock),
@@ -96,6 +100,8 @@ async def build_container(settings: Settings, run_reapers: bool = True) -> Async
             runner=runner,
             clock=SystemClock(),
             ids=UuidGenerator(),
+            nonces=UuidGenerator(),
+            actor=f"ticket-service:{UuidGenerator().new_id()}",
         )
         container = build_use_cases(ports, settings)
         container.extras.update({"client": client, "runner": runner})

@@ -49,6 +49,8 @@ class Reservation:
     version: int
     created_at: int
     updated_at: int
+    actor: str = ""
+    nonce: str = ""
 
     def is_due(self, now_ms: int) -> bool:
         return now_ms >= self.expires_at

@@ -204,3 +204,25 @@ Tests (final run on a fresh test stack):
 - **Redis outage:** 10 of 10 purchases succeeded, the slowest in 15–18 ms.
 
 Commit: see `git log` ("Phase 7: owner decisions").
+
+## Phase 8 — Owner decision on R-31
+
+**Status:** done.
+
+Built:
+- **Actor and nonce on every reservation write (D-049).** `Reservation.actor` (`"<service>:<uuid>"`, one per process) and `Reservation.nonce` (a fresh uuid from a separate generator for every create, transition, settle and recorded refund), stamped by a core `Writer` inside `compare_and_set`, in both services. Codecs carry both fields; the consumer ignores them.
+- **Design:** §3.4 documents the fields. In §4 the "known consequence" is replaced by "exactly one winner", and §4.1 is updated.
+- **Docs:** `docs/sse-contract.md` no longer describes duplicates as expected. Client rule 4 is updated in `scripts/capture-client-flow.sh`, and `docs/client-flow.md` was regenerated from the live stack.
+- **Mass-expiry burst re-run** on the production stack (`HOLD_SECONDS=20`), 2 bursts of 900 with `SIGKILL` of hz2:
+  - **0 duplicate `reservation.expired`**: 867 for 867 and 872 for 872 (Phase 7: 497 of 847 duplicated);
+  - 0 "stored entry is ours" re-checks (Phase 7: 3,114);
+  - 0 false 409s; the ownership re-check fired 14 times.
+- **New finding R-36:** the Redis publisher drops SSE events under bursts (`MaxConnectionsError`, a redis-py 8.2.0 default pool of 100 connections). There were 626 dropped publishes across 3 replicas in the two bursts. Recorded, not fixed (owner decision).
+
+Tests (final run on a fresh test stack):
+- `ticket-service-unit` **93 passed** (92 → 93: `test_every_write_carries_the_actor_and_a_fresh_nonce`; the duplicate test now asserts one winner); `payment-service-unit` **44 passed** (2 duplicate tests now assert one winner and one event); `worker-unit` **66 passed** (test items carry `actor` and `nonce`).
+- `ticket-service-integration` **15 passed**; `payment-service-integration` **4 passed**; `worker-integration` **13 passed**.
+- `e2e` **24 passed** in each of 3 consecutive runs (89.45 s, 91.22 s, 90.05 s).
+- **Chaos test 11:** slowest request 9.60–10.39 s; every rejoin probe 0.11–0.12 s.
+
+Commit: see `git log` ("Phase 8: actor and nonce on reservation writes").

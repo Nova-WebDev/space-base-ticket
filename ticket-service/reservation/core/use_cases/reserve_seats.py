@@ -8,6 +8,7 @@ from reservation.core.interfaces.id_generator import IdGenerator
 from reservation.core.interfaces.reservation_repository import ReservationRepository
 from reservation.core.interfaces.seat_repository import SeatRepository
 from reservation.core.interfaces.showtime_repository import ShowtimeRepository
+from reservation.core.use_cases.cas import Writer
 from reservation.core.use_cases.side_effects import SideEffects
 
 log = logging.getLogger("ticket-service")
@@ -24,6 +25,7 @@ class ReserveSeats:
         ids: IdGenerator,
         hold_seconds: int,
         max_seats: int,
+        writer: Writer,
     ):
         self._showtimes = showtimes
         self._seats = seats
@@ -33,6 +35,7 @@ class ReserveSeats:
         self._ids = ids
         self._hold_ms = hold_seconds * 1000
         self._max_seats = max_seats
+        self._writer = writer
 
     async def execute(self, showtime_id: str, user_id: str, requested: list[Seat]) -> Reservation:
         self._validate_shape(requested)
@@ -45,7 +48,7 @@ class ReserveSeats:
         if outside:
             raise InvalidSeats("seat is outside the hall", {"seat": outside[0].as_dict(), "rows": showtime.rows, "cols": showtime.cols})
 
-        held = Reservation.hold(self._ids.new_id(), showtime.id, user_id, requested, showtime.price, self._clock.now_ms(), self._hold_ms)
+        held = self._writer.stamp(Reservation.hold(self._ids.new_id(), showtime.id, user_id, requested, showtime.price, self._clock.now_ms(), self._hold_ms))
         stored = await self._reservations.create(held)
         acquired: list[Seat] = []
         in_flight: Seat | None = None

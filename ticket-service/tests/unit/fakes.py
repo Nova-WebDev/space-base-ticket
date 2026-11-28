@@ -38,6 +38,15 @@ class FakeIds(IdGenerator):
         return f"id-{self.counter:04d}"
 
 
+class FakeNonces(IdGenerator):
+    def __init__(self):
+        self.counter = 0
+
+    def new_id(self) -> str:
+        self.counter += 1
+        return f"n-{self.counter:05d}"
+
+
 class FakeShowtimes(ShowtimeRepository):
     def __init__(self):
         self.entries: dict[str, Showtime] = {}
@@ -232,7 +241,7 @@ class World:
         values.update(settings_overrides)
         self.settings = Settings(**values)
         self.container = build_use_cases(
-            Ports(self.showtimes, self.seats, self.reservations, self.outbox, self.publisher, self.runner, self.clock, self.ids),
+            Ports(self.showtimes, self.seats, self.reservations, self.outbox, self.publisher, self.runner, self.clock, self.ids, FakeNonces(), "actor-a"),
             self.settings,
         )
         original_acquire = self.seats._cas

@@ -1,17 +1,27 @@
 # Final report
 
-Phases 0–7 are done and committed, one commit per phase (`git log`). Phases 6 and 7 implemented the owner's decisions on the previous reports. This report summarizes what the tests and the benchmark show, what still needs a decision, and what remains unverified.
+Phases 0–8 are done and committed, one commit per phase (`git log`). Phases 6–8 implemented the owner's decisions on the previous reports. This report summarizes what the tests and the benchmark show, what still needs a decision, and what remains unverified.
 
 ## Reading order
 
 1. This report.
 2. [`docs/design.md`](design.md), with the owner decisions of Phases 6–7: §3.3, §3.4, §3.6, §4, §5.3, §5.8, §5.9, §5.10, §8, §9, §11, §12 and §14.
-3. [`docs/decisions.md`](decisions.md): 48 decisions, with a status summary at the end. APPROVED: D-037, D-043 (except its release and sell sub-choice), D-047, D-048. SUPERSEDED: D-020, D-040. The rest is NEEDS-REVIEW.
-4. [`docs/risks.md`](risks.md): read R-31, R-33, R-35, R-32 and R-30 first. R-17 and R-18 are closed.
+3. [`docs/decisions.md`](decisions.md): 49 decisions, with a status summary at the end. APPROVED: D-037, D-043 (except its release and sell sub-choice), D-047, D-048, D-049. SUPERSEDED: D-020, D-040. The rest is NEEDS-REVIEW.
+4. [`docs/risks.md`](risks.md): read R-36, R-33, R-35, R-32 and R-30 first. R-17, R-18 and R-31 are closed.
 5. [`docs/benchmark.md`](benchmark.md): 24 runs, consumer lag and the py-spy profile (Phase 6).
 6. [`docs/client-flow.md`](client-flow.md): the product as a client sees it, captured from the running stack.
 7. [`docs/auth.md`](auth.md): the no-auth assumption, the plan, and the signed gateway callback for `/complete`.
 8. [`docs/api.md`](api.md), [`docs/sse-contract.md`](sse-contract.md), [`docs/hazelcast-client-notes.md`](hazelcast-client-notes.md), [`docs/progress.md`](progress.md).
+
+## What Phase 8 changed (owner decision on R-31)
+
+- **Every reservation write carries `actor` and a fresh `nonce`** (design §3.4; D-049). The actor is unique per process, and the nonce is new for every create, transition, settle and recorded refund, in both services. Two actors can no longer write byte-identical entries, so exactly one wins every CAS (design §4; the "known consequence" is removed).
+- **Tests:** the three unit tests that asserted duplicates now assert exactly one winner and one event (racing reapers with separate actors, two identical completes, two starts in the same millisecond). A new test checks that every write carries the actor and a fresh nonce.
+- **Re-measured on the production stack** (2 mass-expiry bursts of 900 holds with `SIGKILL` of hz2, all expiring together under 3 reapers):
+  - **0 duplicate `reservation.expired`**: 867 events for 867 reservations and 872 for 872. Phase 7 had 497 of 847 duplicated.
+  - `seats.released` listed each seat exactly once.
+  - 0 "stored entry is ours" re-checks (Phase 7: 3,114). 0 false 409s.
+- **New finding (R-36, open):** during the bursts the Redis publisher dropped **626 SSE publishes** across the 3 replicas with `MaxConnectionsError`. redis-py 8.2.0's default non-blocking pool allows 100 connections, and a burst opens more. The subscriber received `seats.held` for 766 of 867 and 815 of 872 accepted reservations. This also explains the Phase 7 `seats.held` gap (757 of 847), which I had wrongly put down to a late subscription. Selling, persistence and expiry are unaffected.
 
 ## What Phase 7 changed (owner decisions)
 
@@ -27,7 +37,7 @@ Phases 0–7 are done and committed, one commit per phase (`git log`). Phases 6 
 
 | Suite | Result |
 |---|---|
-| `ticket-service-unit` | 92 passed |
+| `ticket-service-unit` | 93 passed |
 | `payment-service-unit` | 44 passed |
 | `worker-unit` | 66 passed |
 | `ticket-service-integration` | 15 passed |
@@ -35,7 +45,7 @@ Phases 0–7 are done and committed, one commit per phase (`git log`). Phases 6 
 | `worker-integration` | 13 passed |
 | `e2e` (including chaos test 11 and the Redis outage) | 24 passed, 3 consecutive runs |
 
-Total: 258 tests per full run. Nothing was skipped, and no assertion was weakened.
+Total: 259 tests per full run (final Phase 8 run; e2e took 89.45 s, 91.22 s and 90.05 s). Nothing was skipped, and no assertion was weakened. The duplicate-asserting tests were changed to the new owner-decided behaviour.
 
 ## Benchmark summary (Phase 6, unchanged)
 
@@ -54,24 +64,21 @@ The benchmark was not re-run in Phase 7. The cap split cannot change these numbe
 
 ## Phase 7 findings
 
-- **R-31 is common in a mass expiry.** When many holds expire together, the three replicas' reapers often write byte-identical `expired` entries in the same millisecond, and all of them treat the CAS as won.
-  - In burst 4, **497 of 847 reservations (59 %) received more than one `reservation.expired`** (1,451 events, at most 3 per reservation). `seats.released` listed each seat exactly once.
-  - Over bursts 1–3, 3,114 such re-checks were logged, all for the expire transition and all at the expiry moments.
-  - Seat effects stayed exactly-once, and persistence duplicates are harmless. The duplicates are user-visible events. R-31 is raised from low to medium.
-- **R-33 reproduced.** In 2 of the 3 final e2e runs, the first showtime created right after hz2 rejoined took **7.99 s and 7.95 s** to be served by the slowest replica (a cached `None` until the TTL). Every later probe took 0.11–0.12 s. It fails closed and stays within the 10 s bound, which test 11 asserts.
+- **R-31** (duplicate events in a mass expiry, 59 % of reservations) was **resolved in Phase 8**; see above.
+- **R-33 reproduced.** In 2 of the 3 final Phase 7 e2e runs, the first showtime created right after hz2 rejoined took **7.99 s and 7.95 s** to be served by the slowest replica (a cached `None` until the TTL). Every later probe took 0.11–0.12 s, and in the Phase 8 runs every probe took 0.11–0.12 s. It fails closed and stays within the 10 s bound, which test 11 asserts. Left as documented, per the owner.
 
 ## Open decisions for the owner
 
-1. **R-31: duplicate `reservation.*` events in a mass expiry (59 % of reservations in one measurement).** Accepted so far, and no locking per the owner. Lock-free options, not implemented:
-   - **(a)** each reaper shuffles the order of its due batch, so replicas rarely reach the same reservation in the same millisecond. That needs no contract change, but it only reduces the rate.
-   - **(b)** add an actor nonce (for example `updated_by`) to the entry, so two actors never write identical bytes and exactly one wins. That changes the data contract (design §3.4).
-   - **(c)** leave it as is; clients dedupe on `(event, meta.version)` (`docs/client-flow.md` rule 4).
+1. **R-36: SSE events dropped under bursts (626 in two bursts).** Options, not implemented:
+   - **(a)** a `BlockingConnectionPool` with a wait timeout, so publishes queue for a connection instead of failing (the SSE cap of D-047 still bounds the backlog);
+   - **(b)** a larger pool (moves the limit; the Redis server's `maxclients` is 10,000 by default);
+   - **(c)** one publisher task per process that drains a queue and pipelines publishes (fewest connections, most code).
 2. **R-33: stale negative showtime entries after a member rejoin (up to about 8 s measured; bounded by the 10 s TTL).** Options, not implemented:
    - clear the `showtimes` near cache on a member-added event (one cluster listener per replica);
    - re-check a `showtimes` miss on the member. The client's `NearCacheConfig` has no option to skip caching misses (verified: only eviction, in-memory format, `invalidate_on_change`, `max_idle` and `time_to_live`). The adapter would treat a near-cache `None` as unknown and read once through a second, non-near-cached map proxy. That costs one extra round trip, only for showtimes that look missing.
 3. **R-35: the gateway callback is documented, not built.** Until auth exists (R-06), `/complete` is open to clients and the `payments` list is unbounded.
 4. **Seat-map CPU options (R-13; Phase 6 profile).** Faster serialization without pydantic models, precomputed `Data` keys, or chunked cold reads. Not implemented, as instructed. The replica was idle 72.8 % of the time at the measured load.
-5. **Every NEEDS-REVIEW decision in `docs/decisions.md`:** D-001 to D-019, D-021 to D-036, D-038, D-039, D-041, D-042, D-044, D-045, D-046, and the release and sell sub-choice of D-043.
+5. **Every NEEDS-REVIEW decision in `docs/decisions.md`:** D-001 to D-019, D-021 to D-036, D-038, D-039, D-041, D-042, D-044, D-045, D-046, the release and sell sub-choice of D-043, and the implementation choices of D-049 (actor format, separate nonce generator, stamping inside `compare_and_set`).
 
 ## Known gaps beyond design §13
 

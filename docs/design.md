@@ -84,13 +84,17 @@ Seat value:
   "payments": [],
   "version": 1,
   "created_at": 1764230400000,
-  "updated_at": 1764230400000
+  "updated_at": 1764230400000,
+  "actor": "ticket-service:01a220d1-...",
+  "nonce": "01a220d1-..."
 }
 ```
 
 `payments` is a list, in arrival order, of `{"ref": "str", "result": "paid|refunded", "reason": "str|null", "recorded_at": epoch_ms}`. Every incoming `payment_ref` appears exactly once: at most one entry is `paid`, and every other ref is `refunded` with a reason (owner decision R-17). The list grows only by CAS.
 
 `seats` are always stored sorted ascending by `(row, col)`.
+
+`actor` and `nonce` identify the write (owner decision R-31, Phase 8). `actor` is a unique id per process, generated at startup (`"<service>:<uuid>"`). `nonce` is a fresh uuid for **every** write: create, transition, settle and recorded refund. Two actors therefore never write byte-identical entries, even for the same transition in the same millisecond. The consumer ignores both fields.
 
 ### 3.5 Member configuration (`hazelcast/hazelcast.yaml`)
 
@@ -150,11 +154,11 @@ After all seat effects of a terminal transition succeed, a final CAS sets `settl
 - **Seat acquire (§5.3):** on `False`, the actor issues `replace_if_same(seat_key, reservation_id, reservation_id)`, a no-op CAS evaluated on the owning member. If that returns `True`, the seat is held by this reservation and the reserve continues.
 - **Release and sell** results are not re-checked. A re-check of a sell would need a CAS expecting `"S"`, which I2 forbids. A release or sell that reports `False` after it was applied only drops that seat from the actor's `seats.*` event.
 
-**Known consequence (accepted):** two actors can compute byte-identical entries (the same transition in the same millisecond, for example two reapers, or two starts or completes with the same `payment_ref`). Both then believe they won. Seat CAS keeps the seat effects exactly-once, but the persistence event and the user `reservation.*` event can be emitted twice. Persistence duplicates are harmless (version-guarded upsert). SSE clients drop duplicates by `meta.version`. No locking is added.
+**Exactly one winner (owner decision R-31, Phase 8).** Every write carries the writer's `actor` and a fresh `nonce` (§3.4), so the bytes written by two actors always differ. Of two actors racing on the same expected entry, the member accepts exactly one CAS. The loser's re-check (above) finds bytes that are not its own, so it loses and re-reads. Only the winner runs the seat effects, persists and publishes. The re-check still recognises this actor's own write when a member applied it twice.
 
 ### 4.1 Why payment start cannot extend twice
 
-The extension happens only in the `held → paying` transition. A second start call reads `paying`, does no CAS, and returns the current `expires_at`. Five concurrent start calls produce exactly one extension, and all five responses contain the same `expires_at`. Starts that land in the same millisecond compute byte-identical entries and may each publish `reservation.payment_started` (§4, known consequence).
+The extension happens only in the `held → paying` transition. A second start call reads `paying`, does no CAS, and returns the current `expires_at`. Five concurrent start calls produce exactly one CAS winner, one extension and one `reservation.payment_started`, and all five responses contain the same `expires_at`, even when they land in the same millisecond (§4, exactly one winner).
 
 ## 5. Algorithms
 

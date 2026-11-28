@@ -4,7 +4,10 @@ from reservation.core.entities.reservation import Reservation, ReservationStatus
 from reservation.core.entities.seat import Seat
 import asyncio
 
+from reservation.core.use_cases.cas import Writer
 from reservation.core.use_cases.expire_due_reservations import ExpireDueReservations
+from reservation.core.use_cases.transitions import Transitions
+from tests.unit.fakes import FakeNonces
 
 
 def _place(world, reservation_id: str, status: ReservationStatus, seats, *, expires_in: int = 300_000, settled: bool = False, updated_ago: int = 0, user: str = "alice") -> Reservation:
@@ -92,12 +95,13 @@ async def test_expire_cas_applied_but_reported_lost_is_treated_as_won(world):
     assert len(world.publisher.of_type("reservation.expired")) == 1
 
 
-async def test_two_reapers_writing_identical_bytes_both_believe_they_won_and_duplicate_user_events(world):
+async def test_two_reapers_expiring_in_the_same_millisecond_produce_exactly_one_winner_and_one_event(world):
     world.open_showtime()
     reservation = _place(world, "r-1", ReservationStatus.HELD, [(1, 1), (1, 2)], expires_in=0)
     for seat in reservation.seats:
         world.seats.values[("show-1", seat)] = "r-1"
-    other_replica = ExpireDueReservations(world.reservations, world.container.expire_due_reservations._transitions, world.clock)
+    transitions = world.container.expire_due_reservations._transitions
+    other_replica = ExpireDueReservations(world.reservations, Transitions(world.reservations, world.seats, transitions._side_effects, world.clock, Writer("actor-b", FakeNonces())), world.clock)
     a_wrote = asyncio.Event()
     release_a = asyncio.Event()
 
@@ -114,15 +118,26 @@ async def test_two_reapers_writing_identical_bytes_both_believe_they_won_and_dup
     await asyncio.sleep(0)
     world.seats.before_cas = a_pauses_after_its_cas
     replica_a = asyncio.create_task(world.container.expire_due_reservations.execute())
-    assert await replica_b == 1
+    assert await replica_b == 0
     release_a.set()
     assert await replica_a == 1
+    current = world.reservations.current("r-1")
+    assert current.status is ReservationStatus.EXPIRED and current.settled is True and current.actor == "actor-a"
     assert set(world.held_by(reservation).values()) == {"A"}
-    assert world.reservations.current("r-1").settled is True
     await world.runner.run_all()
-    assert len(world.publisher.of_type("reservation.expired")) == 2
+    assert len(world.publisher.of_type("reservation.expired")) == 1
     assert len(world.publisher.of_type("seats.released")) == 1
-    assert world.outbox.types() == ["reservation.expired", "reservation.expired"]
+    assert world.outbox.types() == ["reservation.expired"]
+
+
+async def test_every_write_carries_the_actor_and_a_fresh_nonce(world):
+    world.open_showtime()
+    reservation = await world.reserve([(1, 1)])
+    created = world.reservations.current(reservation.id)
+    await world.container.cancel_reservation.execute(reservation.id, "alice")
+    cancelled = world.reservations.current(reservation.id)
+    assert created.actor == cancelled.actor == "actor-a"
+    assert created.nonce and cancelled.nonce and created.nonce != cancelled.nonce
 
 
 async def test_reaper_does_not_touch_terminal_reservations(world):
