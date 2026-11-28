@@ -25,5 +25,11 @@ async def create_hazelcast_client(settings: Settings) -> HazelcastClient:
         cluster_members=settings.hz_member_list,
         default_int_type="LONG",
         heartbeat_timeout=settings.hz_heartbeat_timeout_seconds,
+        operation_backup_timeout=settings.hz_operation_backup_timeout_seconds,
         near_caches=near_cache_config(settings),
     )
+
+
+def near_cache_statistics(client: HazelcastClient) -> dict:
+    caches = client._near_cache_manager.list_near_caches()
+    return {cache.name: {key: value for key, value in cache.get_statistics().items() if key != "owned_entry_memory_cost"} for cache in caches}

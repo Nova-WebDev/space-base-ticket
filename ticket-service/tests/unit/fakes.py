@@ -58,6 +58,9 @@ class FakeSeats(SeatRepository):
         self.log: list[tuple[str, Seat, str]] = []
         self.fail_on_acquire: Seat | None = None
         self.lose_response_on_acquire: Seat | None = None
+        self.fail_on_release: Seat | None = None
+        self.report_false_after_applying_acquire: Seat | None = None
+        self.cas_calls: list[tuple[str, Seat, str, str]] = []
         self.before_cas = None
 
     def fill(self, showtime: Showtime) -> None:
@@ -74,6 +77,7 @@ class FakeSeats(SeatRepository):
         if self.before_cas is not None:
             await self.before_cas(operation, seat)
         self.log.append((operation, seat, new))
+        self.cas_calls.append((operation, seat, expected, new))
         key = (showtime_id, seat)
         if self.values.get(key) != expected:
             return False
@@ -86,9 +90,13 @@ class FakeSeats(SeatRepository):
         result = await self._cas("acquire", showtime_id, seat, AVAILABLE_VALUE, reservation_id)
         if self.lose_response_on_acquire == seat:
             raise ConnectionError("member died after applying the operation")
+        if self.report_false_after_applying_acquire == seat:
+            return False
         return result
 
     async def release(self, showtime_id: str, seat: Seat, reservation_id: str) -> bool:
+        if self.fail_on_release == seat:
+            raise ConnectionError("member unreachable during release")
         return await self._cas("release", showtime_id, seat, reservation_id, AVAILABLE_VALUE)
 
     async def sell(self, showtime_id: str, seat: Seat, reservation_id: str) -> bool:

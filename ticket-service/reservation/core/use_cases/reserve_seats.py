@@ -54,7 +54,7 @@ class ReserveSeats:
                 in_flight = seat
                 if not await self._seats.acquire(showtime.id, seat, held.id):
                     in_flight = None
-                    await self._roll_back(stored, acquired)
+                    await self._roll_back(stored, acquired + [seat])
                     raise SeatsUnavailable(seat.row, seat.col)
                 acquired.append(seat)
                 in_flight = None
@@ -77,10 +77,18 @@ class ReserveSeats:
             duplicate = next(seat for seat in requested if requested.count(seat) > 1)
             raise InvalidSeats("duplicate seat", {"seat": duplicate.as_dict()})
 
-    async def _roll_back(self, stored: StoredReservation, acquired: list[Seat]) -> None:
+    async def _roll_back(self, stored: StoredReservation, attempted: list[Seat]) -> None:
         reservation = stored.reservation
-        for seat in reversed(acquired):
-            await self._seats.release(reservation.showtime_id, seat, reservation.id)
+        unreleased = 0
+        for seat in reversed(attempted):
+            try:
+                await self._seats.release(reservation.showtime_id, seat, reservation.id)
+            except Exception:
+                unreleased += 1
+                log.exception(f"[reserve] release of {seat.as_dict()} for {reservation.id} failed")
+        if unreleased:
+            log.warning(f"[reserve] keeping {reservation.id} with {unreleased} unconfirmed releases; the reaper will expire it")
+            return
         await self._reservations.remove(stored)
 
     async def _roll_back_quietly(self, stored: StoredReservation, acquired: list[Seat]) -> None:

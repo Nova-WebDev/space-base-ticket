@@ -111,37 +111,31 @@ Commit: `4bca217`.
 
 ## Phase 5 — Chaos, benchmark, docs
 
-**Status:** IN PROGRESS. Stopped by the owner mid-phase and committed as "WIP phase 5". No tests were run after the last chaos run described below.
+**Status:** done. The session resumed after a context reset. `git status` was clean at `9a0ea31 WIP phase 5`, so nothing needed recovering.
 
-### Done
-- `scripts/chaos-kill-member.sh kill|start|status [hz1|hz2|hz3]`. It uses the `docker` CLI, or the Docker API over the socket with curl. It honours `COMPOSE_PROJECT_NAME`.
-- `e2e/tests/test_05_chaos.py` (test 11) is written. It runs 300 overlapping 1–6-seat reservations in a 10×10 hall, paced over about 1.2 s, and kills hz2 after 0.3 s. It then checks:
-  - status codes;
-  - space consistency (snapshot checker);
-  - all seats released after expiry;
-  - every winner `expired`;
-  - Postgres matching the space after drain;
-  - restart of hz2 and the cluster back at 3 members;
-  - the autouse fixture: an empty `invariant_violations` table.
-- Bugs found while building test 11, all fixed in code:
-  - **In-flight seat leak on reserve rollback** (D-029, R-24). Fixed, with unit test `test_lost_response_after_a_member_applied_the_cas_still_releases_that_seat`. `ticket-service-unit` gave **77 passed** after the fix.
-  - **Failover stall of more than 30 s after a member kill** (D-030, R-25). Member heartbeat is now 1 s with a 10 s timeout, the client `heartbeat_timeout` is 10 s, and `HazelcastError` maps to `503 SPACE_UNAVAILABLE` in ticket-service and payment-service. **Not yet verified.**
-  - **Integration-test data leaking into the stack's persistence** (D-031, R-28). Fixed with `RESERVATIONS_MAP`. On a fresh stack, `ticket-service-integration` gave **11 passed** and `payment-service-integration` gave **4 passed**.
-- The k6 image `grafana/k6` was pulled locally.
+Built:
+- **Reserve rollback hardening.** D-029 follow-up: every attempted seat is released independently, and the entry is removed only if every release returned. D-032: the seat whose acquire returned `False` is released too, because a member can apply a CAS twice during failover. Releases are always `replace_if_same(key, reservation_id, "A")`.
+- **Failover latency.** D-030 was verified. D-033 sets the client `operation_backup_timeout` to 2 s, which removed a 15 s tail.
+- **Chaos test 11.** It allows `{202, 409, 503}`, requires every 503 to be `SPACE_UNAVAILABLE`, and requires the slowest request to be below 13 s (asserted after the invariant checks). It also measures R-02: every replica must show the converged seat map within `NEAR_CACHE_TTL_SECONDS`.
+- `GET /stats/near-cache` (D-034).
+- **Benchmark.** `loadtest/` holds the k6 scenarios (`seatmap`, `reserve_hot`, `reserve_spread`, `ttl`), plus `bench.sh`, `summarize.py` and the README. `docs/benchmark.md` has the raw numbers, with the near cache on and off.
+- **`docs/client-flow.md`**, generated from the live stack by `scripts/capture-client-flow.sh` (D-035).
+- **Doc updates:**
+  - `docs/api.md`: a captured 503 `SPACE_UNAVAILABLE`, and the false-409 note.
+  - `docs/hazelcast-client-notes.md` §9: the failure facts.
+  - `README.md`: rewritten, with a mermaid diagram.
+  - `docs/REPORT.md`: new.
+- **New findings recorded:** R-29 (double execution, false 409s) and R-30 (the persistence ringbuffer fills at 200,000 events per hour, found after the benchmark).
 
-### Last test result (not passing)
-- `e2e tests/test_05_chaos.py`: **1 failed**. The assertion `set(codes) <= {202, 409, 500}` failed with `{409: 271, 202: 28, 503: 1}`. The 503 is the new D-030 mapping, and the test still expects the old 500. The checks after that line did not run in that attempt.
+Tests (final run on a fresh test stack):
+- `ticket-service-unit` **81 passed** (77 → 81: 4 new rollback tests); `payment-service-unit` **37 passed**; `worker-unit` **64 passed**.
+- `ticket-service-integration` **12 passed** (1 new: near-cache statistics); `payment-service-integration` **4 passed**; `worker-integration` **12 passed**.
+- `e2e` **20 passed** in each of 3 consecutive runs (59.99 s, 59.43 s, 62.30 s).
+- Chaos test 11: 11 consecutive passes since the D-032 and D-033 fixes (8 standalone runs, then the 3 full e2e runs). Slowest request 9.44–10.93 s; 0–4 of 300 requests got a 503 per run; 0 stale seat-map responses after convergence.
 
-### Not re-run since the Phase 5 code changes
-- `worker-unit`, `worker-integration`, `payment-service-unit` and the full `e2e` suite were not re-run after the D-030 changes (heartbeat settings, 503 handler, `RESERVATIONS_MAP` setting). Their last results were green at the Phase 4 commit.
+Bugs found in this phase and fixed:
+- an orphaned seat after a double-applied acquire (D-032);
+- a 15 s failover tail (D-033);
+- `bench.sh` running the "near cache off" mode with the near cache on (caught by the near-cache counters; the run was discarded).
 
-### Remaining in Phase 5
-1. Change test 11's allowed status set to `{202, 409, 503}`. Then re-run test 11 on a fresh stack (`down -v`, `up --build infra`) until it passes, and check that no request exceeds the client timeout after D-030. If it is flaky, find the cause.
-2. Re-run every suite: 3 unit, 3 integration and the full e2e, several times for stability.
-3. `loadtest/` k6 scenarios (design §15): seat-map read throughput and latency; reserve under contention (hot hall); reserve without contention (many halls). Add a `/stats` near-cache hit counter, or an equivalent, to show zero network calls on the seat-map path. Write `loadtest/README.md` with the exact commands.
-4. Run the benchmark with `NEAR_CACHE_ENABLED=true` (per-key `get`) and `false` (`get_all`). Write `docs/benchmark.md` with the machine specs and raw p50, p95, p99, req/s and error rate.
-5. `docs/client-flow.md`: a curl and `curl -N /sse` walkthrough with real captured output covering the happy path, seat conflict, cancel, hold expiry, late payment with refund and SSE reconnect. It must state the at-most-once rule and re-fetch on reconnect. A script with short `HOLD_SECONDS` is planned for reproducible captures.
-6. Review every doc against the running system. `docs/api.md` needs the new `503 SPACE_UNAVAILABLE` response captured and documented.
-7. `README.md`: what the system is, a mermaid architecture diagram, how to run, test and benchmark, and links to every doc.
-8. `docs/REPORT.md`: test totals per suite, the benchmark summary, every NEEDS-REVIEW decision with a link, top risks and a reading order.
-9. Commit Phase 5.
+Commit: see `git log` ("Phase 5: chaos, benchmark, docs").

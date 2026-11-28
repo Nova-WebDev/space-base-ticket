@@ -64,6 +64,61 @@ async def test_lost_response_after_a_member_applied_the_cas_still_releases_that_
         await world.reserve([(1, 1), (1, 2), (1, 3)])
     assert [world.seats.value("show-1", 1, c) for c in (1, 2, 3)] == ["A", "A", "A"]
     assert world.reservations.entries == {}
+    reservation_id = "id-0001"
+    releases = [call for call in world.seats.cas_calls if call[0] == "release"]
+    assert releases == [("release", Seat(1, 2), reservation_id, "A"), ("release", Seat(1, 1), reservation_id, "A")]
+    assert Seat(1, 3) not in [call[1] for call in world.seats.cas_calls]
+
+
+async def test_acquire_retried_by_a_member_after_it_applied_reports_false_and_is_still_released(world):
+    world.open_showtime()
+    world.seats.report_false_after_applying_acquire = Seat(1, 2)
+    with pytest.raises(SeatsUnavailable) as raised:
+        await world.reserve([(1, 1), (1, 2), (1, 3)])
+    assert raised.value.details["seat"] == {"row": 1, "col": 2}
+    assert [world.seats.value("show-1", 1, c) for c in (1, 2, 3)] == ["A", "A", "A"]
+    assert world.reservations.entries == {}
+    releases = [call for call in world.seats.cas_calls if call[0] == "release"]
+    assert releases == [("release", Seat(1, 2), "id-0001", "A"), ("release", Seat(1, 1), "id-0001", "A")]
+
+
+async def test_release_of_the_conflicting_seat_never_touches_another_reservations_hold(world):
+    world.open_showtime()
+    world.seats.values[("show-1", Seat(1, 2))] = "someone-else"
+    with pytest.raises(SeatsUnavailable):
+        await world.reserve([(1, 1), (1, 2)])
+    assert world.seats.value("show-1", 1, 2) == "someone-else"
+    assert ("release", Seat(1, 2), "id-0001", "A") in world.seats.cas_calls
+
+
+async def test_rollback_tries_every_seat_and_keeps_the_entry_when_a_release_errors(world):
+    world.open_showtime()
+    world.seats.lose_response_on_acquire = Seat(1, 3)
+    world.seats.fail_on_release = Seat(1, 2)
+    with pytest.raises(ConnectionError):
+        await world.reserve([(1, 1), (1, 2), (1, 3)])
+    reservation_id = "id-0001"
+    assert world.seats.value("show-1", 1, 1) == "A"
+    assert world.seats.value("show-1", 1, 3) == "A"
+    assert world.seats.value("show-1", 1, 2) == reservation_id
+    assert world.status(reservation_id) is ReservationStatus.HELD
+    world.seats.fail_on_release = None
+    world.clock.advance(300_000)
+    assert await world.container.expire_due_reservations.execute() == 1
+    assert [world.seats.value("show-1", 1, c) for c in (1, 2, 3)] == ["A", "A", "A"]
+    assert world.status(reservation_id) is ReservationStatus.EXPIRED
+
+
+async def test_seat_conflict_rollback_with_a_failing_release_still_returns_conflict(world):
+    world.open_showtime()
+    world.seats.values[("show-1", Seat(1, 3))] = "someone-else"
+    world.seats.fail_on_release = Seat(1, 1)
+    with pytest.raises(SeatsUnavailable):
+        await world.reserve([(1, 1), (1, 2), (1, 3)])
+    reservation_id = "id-0001"
+    assert world.seats.value("show-1", 1, 2) == "A"
+    assert world.seats.value("show-1", 1, 1) == reservation_id
+    assert world.status(reservation_id) is ReservationStatus.HELD
 
 
 async def test_hold_expiring_during_acquisition_is_rolled_back(world):

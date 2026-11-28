@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     persistence_ringbuffer: str = "persistence-events"
     reservations_map: str = "reservations"
     hz_heartbeat_timeout_seconds: float = 10.0
+    hz_operation_backup_timeout_seconds: float = 2.0
     shutdown_drain_seconds: float = 10.0
     log_level: str = "INFO"
     instance_name: str = socket.gethostname()

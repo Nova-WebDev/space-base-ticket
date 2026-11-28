@@ -230,6 +230,7 @@ services:
       JWT_AUDIENCE: cinema
       HOLD_SECONDS: 3
       PAYMENT_EXTENSION_SECONDS: 3
+      NEAR_CACHE_TTL_SECONDS: 10
       COMPOSE_PROJECT_NAME: cinema-test
     volumes:
       - ./.dev-keys/private_key.pem:/keys/private_key.pem:ro

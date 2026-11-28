@@ -12,6 +12,21 @@ Every response from a Python service carries `X-Service` and `X-Instance` header
 
 Every example below is a real response captured through nginx from the running stack (`docker compose up`). Only the `Date`, `Server`, `Connection` and `X-Instance` headers were removed.
 
+### Errors common to every ticket and payment route
+
+**503 SPACE_UNAVAILABLE**: a Hazelcast operation failed, for example because the connection to a member dropped while the member was dying (decision D-030). It is safe to retry: the request either did not change anything, or its rollback released what it acquired (D-029, D-032). Captured during `docker kill --signal KILL cinema-hz2-1` under a burst of 900 single-seat reserves (27 of the 900 got 503):
+
+```
+HTTP/1.1 503 Service Unavailable
+Content-Type: application/json
+Content-Length: 97
+x-service: ticket-service
+
+{"code":"SPACE_UNAVAILABLE","message":"the space is temporarily unavailable; retry","details":{}}
+```
+
+In the same burst, 39 requests for distinct free seats got `409 SEATS_UNAVAILABLE` with `reason: "taken"`. During a member failover the member side can apply a seat CAS twice and report `False` (R-29). The seat is released by the rollback (verified: all 900 seats were `"A"` after the holds expired), but that client sees a false conflict. Clients should treat a 409 during an incident as retryable.
+
 ---
 
 ## Admin (worker): `/api/admin`

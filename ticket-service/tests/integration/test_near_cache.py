@@ -3,6 +3,7 @@ import time
 
 import pytest
 
+from app.hazelcast import near_cache_statistics
 from reservation.core.entities.seat import Seat
 from reservation.core.errors.errors import SeatsUnavailable
 from tests.integration.conftest import open_showtime
@@ -39,6 +40,17 @@ async def test_repeated_seat_maps_are_served_from_the_near_cache(raw, replica_b)
     await replica_b.get_seat_map.execute(showtime_id)
     await replica_b.get_seat_map.execute(showtime_id)
     assert seats_b._near_cache._hits - hits_before == 200
+
+
+async def test_near_cache_statistics_report_hits_and_misses_of_a_seat_map(raw, replica_b):
+    showtime_id = await open_showtime(raw, rows=10, cols=10)
+    before = near_cache_statistics(replica_b.extras["client"])["seats"]
+    await replica_b.get_seat_map.execute(showtime_id)
+    await replica_b.get_seat_map.execute(showtime_id)
+    after = near_cache_statistics(replica_b.extras["client"])["seats"]
+    assert after["misses"] - before["misses"] == 100
+    assert after["hits"] - before["hits"] == 100
+    assert {"hits", "misses", "expirations", "invalidations", "owned_entry_count"} <= set(after)
 
 
 async def test_poisoned_near_cache_never_decides_a_reservation(raw, replica_a, replica_b):
