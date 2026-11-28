@@ -33,7 +33,8 @@ def create_app(container_factory: Callable[[Settings], AbstractAsyncContextManag
 
     @application.get("/stats/tasks")
     async def task_stats(request: Request) -> dict:
-        return {"instance": settings.instance_name, **request.app.state.container.extras["runner"].statistics()}
+        extras = request.app.state.container.extras
+        return {"instance": settings.instance_name, "persistence": extras["runner"].statistics(), "sse": extras["publisher"].statistics()}
 
     install_exception_handlers(application)
     application.include_router(payments_router)

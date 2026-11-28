@@ -226,3 +226,32 @@ Tests (final run on a fresh test stack):
 - **Chaos test 11:** slowest request 9.60–10.39 s; every rejoin probe 0.11–0.12 s.
 
 Commit: see `git log` ("Phase 8: actor and nonce on reservation writes").
+
+## Phase 9 — Owner decision on R-36 (queued SSE publisher)
+
+**Status:** IN PROGRESS, committed as "WIP phase 9" because the usage limit was reached.
+
+Done:
+- `QueuedRedisPublisher` in both services (`infrastructure/redis/event_publisher.py`):
+  - a bounded `asyncio.Queue` (bound = `MAX_PENDING_SSE_TASKS`) drained by one consumer over a single long-lived connection (pool `max_connections=1`);
+  - a single `publish` when one message is waiting, a non-transactional pipeline (up to 500) when several are; FIFO order kept;
+  - a full queue drops and counts (`dropped_full`); a publish while disconnected drops and counts (`dropped_disconnected`), and so does every queued event when the connection fails;
+  - reconnect backoff 1, 2, 4, 8, 16, then 30 s;
+  - `GET /stats/tasks` reports `{"persistence": ..., "sse": ...}`.
+- `EventPublisher.publish` is now synchronous (non-blocking enqueue). SSE no longer goes through the task runner, and the runner keeps only the persistence cap (`MAX_PENDING_PERSISTENCE_TASKS`). `TaskKind` was removed.
+- Unit tests:
+  - `ticket-service-unit` **95 passed** and `payment-service-unit` **49 passed**;
+  - new publisher tests in both services: order and pipelining, the queue bound, disconnect drops with the backoff schedule and reconnect, publishing before the first connection;
+  - two ticket tests now assert that SSE is enqueued synchronously while persistence stays in the background.
+- Integration tests (test stack): `ticket-service-integration` **15 passed**. The real Redis test shows 300 of 300 in order over exactly 1 connection, with 0 drops; the full-ringbuffer test shows 200 of 200 and 20 of 20 `seats.held` with 0 SSE drops. `payment-service-integration` **4 passed**.
+
+Remaining:
+1. Run `worker-unit`, `worker-integration` and e2e (3 runs) on a fresh stack. The Redis outage e2e test must still pass, and SSE recovery now depends on the publisher's backoff.
+2. Re-run the member-kill expiry bursts on the production stack (`HOLD_SECONDS=20`; `scratchpad` scripts `capture503.sh` and `count_events.py` must be recreated) and record the SSE drop count in `docs/risks.md` R-36 (target 0 with Redis healthy), using `[sse] dropped` log lines and `/stats/tasks`.
+3. Docs:
+   - `docs/design.md` §5.10 and §12: the queued publisher, and `MAX_PENDING_SSE_TASKS` as the queue bound;
+   - `docs/decisions.md`: a new D-050 (APPROVED) with its implementation choices;
+   - `docs/sse-contract.md`: publisher section;
+   - `docs/risks.md` R-36;
+   - `docs/REPORT.md`.
+4. Final commit "Phase 9: queued SSE publisher".

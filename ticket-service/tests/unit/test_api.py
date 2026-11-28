@@ -30,8 +30,8 @@ async def test_reserve_returns_202_pending_before_any_side_effect(api, world):
     assert body["seats"] == [{"row": 1, "col": 3}, {"row": 2, "col": 2}]
     assert body["amount"] == 2000
     assert body["expires_at"].endswith("Z")
-    assert world.publisher.events == [] and world.outbox.events == []
-    assert len(world.runner.queued) == 2
+    assert world.outbox.events == [] and world.publisher.types() == ["seats.held"]
+    assert len(world.runner.queued) == 1
 
 
 @pytest.mark.parametrize(

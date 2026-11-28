@@ -228,11 +228,12 @@ async def test_correctness_never_comes_from_the_near_cached_view(world):
     assert world.seats.value("show-1", 1, 1) == "held-by-bob"
 
 
-async def test_side_effects_run_only_in_the_background(world):
+async def test_persistence_runs_in_the_background_and_sse_is_only_enqueued(world):
     world.open_showtime()
     reservation = await world.reserve([(1, 1)])
-    assert world.outbox.events == [] and world.publisher.events == []
-    assert len(world.runner.queued) == 2
+    assert world.outbox.events == []
+    assert world.publisher.types() == ["seats.held"]
+    assert len(world.runner.queued) == 1
     assert await world.runner.run_all() == []
     assert world.outbox.types() == ["reservation.created"]
     assert world.outbox.events[0].reservation == reservation

@@ -192,7 +192,7 @@ class FakePublisher(EventPublisher):
     def __init__(self):
         self.events: list[SseEvent] = []
 
-    async def publish(self, event: SseEvent) -> None:
+    def publish(self, event: SseEvent) -> None:
         self.events.append(event)
 
     def types(self) -> list[str]:
@@ -205,10 +205,10 @@ class FakePublisher(EventPublisher):
 class FakeRunner(TaskRunner):
     def __init__(self):
         self.queued: list[tuple[str, Coroutine]] = []
-        self.kinds: list[tuple[str, object]] = []
+        self.kinds: list[str] = []
 
-    def spawn(self, work: Coroutine, name: str, kind=None) -> None:
-        self.kinds.append((name.split()[0], kind))
+    def spawn(self, work: Coroutine, name: str) -> None:
+        self.kinds.append(name.split()[0])
         self.queued.append((name, work))
 
     async def run_all(self) -> list[Exception]:

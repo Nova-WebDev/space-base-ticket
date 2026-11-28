@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from app.hazelcast import create_hazelcast_client
 from app.kernel.periodic import PeriodicTask
 from app.kernel.timefmt import ms_to_iso
-from app.redis import create_redis_client
+from app.redis import single_connection_client
 from app.settings import Settings
 from reservation.core.interfaces.clock import Clock
 from reservation.core.interfaces.event_publisher import EventPublisher
@@ -29,7 +29,7 @@ from reservation.infrastructure.hazelcast.persistence_outbox import RingbufferPe
 from reservation.infrastructure.hazelcast.reservation_repository import HazelcastReservationRepository
 from reservation.infrastructure.hazelcast.seat_repository import HazelcastSeatRepository
 from reservation.infrastructure.hazelcast.showtime_repository import HazelcastShowtimeRepository
-from reservation.infrastructure.redis.event_publisher import RedisEventPublisher
+from reservation.infrastructure.redis.event_publisher import QueuedRedisPublisher
 from reservation.infrastructure.system.background_tasks import BackgroundTasks
 from reservation.infrastructure.system.clock import SystemClock, UuidGenerator
 
@@ -88,15 +88,15 @@ def reapers(container: Container, settings: Settings) -> list[PeriodicTask]:
 @asynccontextmanager
 async def build_container(settings: Settings, run_reapers: bool = True) -> AsyncIterator[Container]:
     client = await create_hazelcast_client(settings)
-    redis_client = create_redis_client(settings.redis_url)
-    runner = BackgroundTasks(settings.max_pending_persistence_tasks, settings.max_pending_sse_tasks)
+    publisher = QueuedRedisPublisher(lambda: single_connection_client(settings.redis_url), settings.event_channel, settings.max_pending_sse_tasks)
+    runner = BackgroundTasks(settings.max_pending_persistence_tasks)
     try:
         ports = Ports(
             showtimes=HazelcastShowtimeRepository(await client.get_map("showtimes")),
             seats=HazelcastSeatRepository(await client.get_map("seats"), settings.near_cache_enabled),
             reservations=HazelcastReservationRepository(await client.get_map(settings.reservations_map)),
             outbox=RingbufferPersistenceOutbox(await client.get_ringbuffer(settings.persistence_ringbuffer)),
-            publisher=RedisEventPublisher(redis_client, settings.event_channel),
+            publisher=publisher,
             runner=runner,
             clock=SystemClock(),
             ids=UuidGenerator(),
@@ -104,7 +104,8 @@ async def build_container(settings: Settings, run_reapers: bool = True) -> Async
             actor=f"ticket-service:{UuidGenerator().new_id()}",
         )
         container = build_use_cases(ports, settings)
-        container.extras.update({"client": client, "runner": runner})
+        container.extras.update({"client": client, "runner": runner, "publisher": publisher})
+        await publisher.start()
         tasks = reapers(container, settings) if run_reapers else []
         for task in tasks:
             task.start()
@@ -114,6 +115,7 @@ async def build_container(settings: Settings, run_reapers: bool = True) -> Async
             for task in tasks:
                 await task.stop()
             await runner.drain(settings.shutdown_drain_seconds)
+            await publisher.stop(settings.shutdown_drain_seconds)
     finally:
         await client.shutdown()
-        await redis_client.aclose()
+        await publisher.stop(0)

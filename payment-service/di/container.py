@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 
 from app.hazelcast import create_hazelcast_client
 from app.kernel.timefmt import ms_to_iso
-from app.redis import create_redis_client
+from app.redis import single_connection_client
 from app.settings import Settings
 from payment.core.interfaces.clock import Clock
 from payment.core.interfaces.event_publisher import EventPublisher
@@ -21,7 +21,7 @@ from payment.core.use_cases.cas import Writer
 from payment.infrastructure.hazelcast.persistence_outbox import RingbufferPersistenceOutbox
 from payment.infrastructure.hazelcast.reservation_repository import HazelcastReservationRepository
 from payment.infrastructure.hazelcast.seat_repository import HazelcastSeatRepository
-from payment.infrastructure.redis.event_publisher import RedisEventPublisher
+from payment.infrastructure.redis.event_publisher import QueuedRedisPublisher
 from payment.infrastructure.system.background_tasks import BackgroundTasks
 from payment.infrastructure.system.clock import SystemClock, UuidGenerator
 
@@ -58,14 +58,14 @@ def build_use_cases(ports: Ports, settings: Settings) -> Container:
 @asynccontextmanager
 async def build_container(settings: Settings) -> AsyncIterator[Container]:
     client = await create_hazelcast_client(settings)
-    redis_client = create_redis_client(settings.redis_url)
-    runner = BackgroundTasks(settings.max_pending_persistence_tasks, settings.max_pending_sse_tasks)
+    publisher = QueuedRedisPublisher(lambda: single_connection_client(settings.redis_url), settings.event_channel, settings.max_pending_sse_tasks)
+    runner = BackgroundTasks(settings.max_pending_persistence_tasks)
     try:
         ports = Ports(
             reservations=HazelcastReservationRepository(await client.get_map(settings.reservations_map)),
             seats=HazelcastSeatRepository(await client.get_map("seats")),
             outbox=RingbufferPersistenceOutbox(await client.get_ringbuffer(settings.persistence_ringbuffer)),
-            publisher=RedisEventPublisher(redis_client, settings.event_channel),
+            publisher=publisher,
             runner=runner,
             clock=SystemClock(),
             ids=UuidGenerator(),
@@ -73,11 +73,13 @@ async def build_container(settings: Settings) -> AsyncIterator[Container]:
             actor=f"payment-service:{UuidGenerator().new_id()}",
         )
         container = build_use_cases(ports, settings)
-        container.extras.update({"client": client, "runner": runner})
+        container.extras.update({"client": client, "runner": runner, "publisher": publisher})
+        await publisher.start()
         try:
             yield container
         finally:
             await runner.drain(settings.shutdown_drain_seconds)
+            await publisher.stop(settings.shutdown_drain_seconds)
     finally:
         await client.shutdown()
-        await redis_client.aclose()
+        await publisher.stop(0)

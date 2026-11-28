@@ -221,13 +221,14 @@ async def test_settle_retries_when_payment_service_changed_the_entry(world):
     assert current.status is ReservationStatus.EXPIRED and current.settled is True
 
 
-async def test_every_side_effect_is_spawned_with_its_task_kind(world):
+async def test_sse_goes_to_the_publisher_and_only_persistence_goes_to_the_runner(world):
     world.open_showtime()
     reservation = await world.reserve([(1, 1)])
     await world.container.cancel_reservation.execute(reservation.id, "alice")
     expiring = _place(world, "r-exp", ReservationStatus.HELD, [(2, 1)], expires_in=0)
     world.seats.values[("show-1", Seat(2, 1))] = expiring.id
     await world.container.expire_due_reservations.execute()
-    kinds = {(prefix, str(kind)) for prefix, kind in world.runner.kinds}
-    assert kinds == {("sse", "sse"), ("persist", "persistence")}
-    assert len(world.runner.kinds) == 7
+    assert world.runner.kinds == ["persist", "persist", "persist"]
+    assert sorted(world.publisher.types()) == ["reservation.expired", "seats.held", "seats.released", "seats.released"]
+    await world.runner.run_all()
+    assert "reservation.confirmed" in world.publisher.types()

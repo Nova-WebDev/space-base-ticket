@@ -119,7 +119,7 @@ class FakePublisher(EventPublisher):
     def __init__(self):
         self.events: list[SseEvent] = []
 
-    async def publish(self, event: SseEvent) -> None:
+    def publish(self, event: SseEvent) -> None:
         self.events.append(event)
 
     def types(self) -> list[str]:
@@ -133,7 +133,7 @@ class FakeRunner(TaskRunner):
     def __init__(self):
         self.queued: list[Coroutine] = []
 
-    def spawn(self, work: Coroutine, name: str, kind=None) -> None:
+    def spawn(self, work: Coroutine, name: str) -> None:
         self.queued.append(work)
 
     async def run_all(self) -> None:

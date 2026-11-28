@@ -72,13 +72,13 @@ async def test_full_ringbuffer_never_blocks_reserve_and_never_stops_sse(raw, set
                   f"seats.held published {first_held}/{ROWS * COLS} then {second_held}/{COLS}; tasks {first} -> {later} -> {final}")
             assert len(durations) == ROWS * COLS
             assert max(durations) < 0.5, max(durations)
-            persistence = [stats["persistence"] for stats in (first, later, final)]
-            assert max(stats["pending"] for stats in persistence) <= PERSISTENCE_CAP
-            assert later["persistence"]["pending"] == PERSISTENCE_CAP
-            assert first["persistence"]["dropped"] == ROWS * COLS - PERSISTENCE_CAP
-            assert final["persistence"]["dropped"] - later["persistence"]["dropped"] == COLS
+            assert max(stats["pending"] for stats in (first, later, final)) <= PERSISTENCE_CAP
+            assert later["pending"] == PERSISTENCE_CAP
+            assert first["dropped"] == ROWS * COLS - PERSISTENCE_CAP
+            assert final["dropped"] - later["dropped"] == COLS
             assert first_held == ROWS * COLS and second_held == COLS
-            assert final["sse"]["dropped"] == 0
+            sse = replica.extras["publisher"].statistics()
+            assert sse["dropped_full"] == 0 and sse["dropped_disconnected"] == 0 and sse["published"] >= ROWS * COLS + COLS
             assert await ringbuffer.size() == 100
             assert sum("ringbuffer full" in message for message in lines.messages) >= 2 * PERSISTENCE_CAP
     finally:
